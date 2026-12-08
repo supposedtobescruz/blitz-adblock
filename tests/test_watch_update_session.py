@@ -1,0 +1,246 @@
+"""Tests for watch_update session mode: the version-change predicate and loop.
+
+Everything is injected: no real subprocess, Blitz, PowerShell or sleep.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import watch_update  # noqa: E402
+
+GRACE = 600
+
+
+class DecideTests(unittest.TestCase):
+    def test_unchanged_version_is_noop(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=False,
+                has_pac=False,
+                process_age_seconds=1,
+                grace_seconds=GRACE,
+            ),
+            "none",
+        )
+
+    def test_changed_with_pac_is_noop(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=True,
+                process_age_seconds=99999,
+                grace_seconds=GRACE,
+            ),
+            "none",
+        )
+
+    def test_changed_without_pac_young_process_restarts(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=False,
+                process_age_seconds=30,
+                grace_seconds=GRACE,
+            ),
+            "restart",
+        )
+
+    def test_changed_without_pac_old_process_defers(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=False,
+                process_age_seconds=GRACE + 1,
+                grace_seconds=GRACE,
+            ),
+            "defer",
+        )
+
+    def test_grace_boundary_is_not_young(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=False,
+                process_age_seconds=GRACE,
+                grace_seconds=GRACE,
+            ),
+            "defer",
+        )
+
+    def test_changed_without_pac_unknown_age_defers(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=False,
+                process_age_seconds=None,
+                grace_seconds=GRACE,
+            ),
+            "defer",
+        )
+
+    def test_changed_with_unknown_pac_defers(self):
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True,
+                has_pac=None,
+                process_age_seconds=10,
+                grace_seconds=GRACE,
+            ),
+            "defer",
+        )
+
+
+class SessionWatchTests(unittest.TestCase):
+    def _run(self, versions, pids, info, *, max_polls, started="1.0.0"):
+        calls = []
+        logs = []
+        slept = []
+
+        def version_fn():
+            calls.append("version")
+            value = versions.pop(0)
+            return value
+
+        def pids_fn():
+            calls.append("pids")
+            value = pids.pop(0) if pids else []
+            return value
+
+        def record(name):
+            def inner():
+                calls.append(name)
+                return True
+
+            return inner
+
+        outcome = watch_update.session_watch(
+            version_fn=version_fn,
+            info_fn=lambda: (calls.append("info"), info)[1],
+            pids_fn=pids_fn,
+            sync_fn=record("sync"),
+            clear_cache_fn=record("clear"),
+            stop_fn=record("stop"),
+            launch_fn=record("launch"),
+            log_fn=logs.append,
+            sleep_fn=slept.append,
+            poll_seconds=0,
+            max_polls=max_polls,
+            grace_seconds=GRACE,
+            started_version=started,
+        )
+        return outcome, calls, logs, slept
+
+    def test_young_pacless_relaunch_restarts_in_order(self):
+        outcome, calls, logs, _ = self._run(
+            versions=["1.0.0", "1.0.0", "1.1.0"],
+            pids=[[10], [10], [10]],
+            info={"pid": 10, "has_pac": False, "age_seconds": 20},
+            max_polls=5,
+        )
+        self.assertEqual(outcome, "restarted")
+        self.assertEqual(calls.count("version"), 3)
+        self.assertEqual(
+            [c for c in calls if c in ("sync", "clear", "stop", "launch")],
+            ["sync", "clear", "stop", "launch"],
+        )
+        self.assertTrue(any("restarting" in line for line in logs))
+
+    def test_old_pacless_process_defers_and_never_stops_blitz(self):
+        outcome, calls, logs, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[10], [10]],
+            info={"pid": 10, "has_pac": False, "age_seconds": 7200},
+            max_polls=5,
+        )
+        self.assertEqual(outcome, "deferred")
+        self.assertNotIn("stop", calls)
+        self.assertNotIn("launch", calls)
+        self.assertNotIn("sync", calls)
+        self.assertTrue(any("deferring" in line for line in logs))
+
+    def test_unknown_info_defers(self):
+        outcome, calls, _, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[10], [10]],
+            info=None,
+            max_polls=3,
+        )
+        self.assertEqual(outcome, "deferred")
+        self.assertNotIn("stop", calls)
+
+    def test_changed_with_pac_reports_already_pac(self):
+        outcome, calls, logs, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[10], [10]],
+            info={"pid": 10, "has_pac": True, "age_seconds": 10},
+            max_polls=3,
+        )
+        self.assertEqual(outcome, "already-pac")
+        self.assertFalse(
+            [c for c in calls if c in ("sync", "clear", "stop", "launch")]
+        )
+        self.assertTrue(any("already has" in line for line in logs))
+
+    def test_app_closed_stops_without_actions(self):
+        outcome, calls, _, _ = self._run(
+            versions=["1.0.0"],
+            pids=[[10], []],
+            info=None,
+            max_polls=5,
+        )
+        self.assertEqual(outcome, "app-closed")
+        self.assertFalse(
+            [c for c in calls if c in ("sync", "clear", "stop", "launch")]
+        )
+        # The version is never probed after the process disappears.
+        self.assertEqual(calls.count("version"), 1)
+
+    def test_timeout_is_bounded_by_max_polls(self):
+        outcome, calls, _, slept = self._run(
+            versions=["1.0.0"] * 3,
+            pids=[[10]] * 3,
+            info=None,
+            max_polls=3,
+        )
+        self.assertEqual(outcome, "timeout")
+        self.assertEqual(calls.count("version"), 3)
+        self.assertEqual(len(slept), 3)
+
+    def test_zero_max_polls_does_nothing(self):
+        outcome, calls, _, _ = self._run(
+            versions=[],
+            pids=[[10]],
+            info=None,
+            max_polls=0,
+        )
+        self.assertEqual(outcome, "timeout")
+        self.assertEqual(calls, [])
+
+    def test_transient_none_version_is_treated_as_unchanged(self):
+        outcome, calls, _, _ = self._run(
+            versions=[None, "1.0.0", None, "1.0.0"],
+            pids=[[10], [10], [10], [10]],
+            info=None,
+            max_polls=4,
+        )
+        self.assertEqual(outcome, "timeout")
+        self.assertEqual(calls.count("version"), 4)
+        self.assertNotIn("info", calls)
+
+
+class ProcessAgeTests(unittest.TestCase):
+    def test_bad_stamp_is_unknown(self):
+        self.assertIsNone(watch_update.process_age_seconds(""))
+
+    def test_unparsable_stamp_is_unknown(self):
+        self.assertIsNone(watch_update.process_age_seconds("not a date"))
+
+
+if __name__ == "__main__":
+    unittest.main()

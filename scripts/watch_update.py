@@ -13,9 +13,16 @@ version changes it rebuilds the PAC (sync_pac.py), stops any Blitz process that
 was relaunched without our `--proxy-pac-url`, and starts Blitz again with the new
 PAC. Only one restart is ever performed.
 
-If no update is pending the process exits and nothing is left running.
+If no update is pending the process exits and nothing is left running, unless
+`--session` was passed: then it keeps polling the version in the background for
+the rest of the session (Blitz checks for updates hourly). A mid-session update
+relaunches Blitz without the PAC. Session mode only restarts a *young* process
+(the updater just relaunched it, so the user is still at login); an older
+process is left alone and the next launcher click fixes it. The session loop is
+hard-capped by `--session-max-seconds` (default 8 hours).
 
 Usage (normally called by the launcher):
+    python watch_update.py --since-bytes 123456 --session
     python watch_update.py --since-bytes 123456 --log-boot-seconds 120
     python watch_update.py --disable            # no-op
 Exit codes: 0 = nothing to do / handled, 1 = error.
@@ -27,6 +34,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,6 +56,18 @@ WATCH_LOG = os.path.join(ROOT, "build", "update-watch.log")
 
 NO_UPDATE = ("is not available", "not available (latest version", "checking for update failed")
 UPDATE_FOUND = ("found version", "downloading update", "update downloaded", "update available", "new version")
+
+# One CIM query, same output shape as diagnose.PS_QUERY so the parser is shared.
+PS_MAIN_PROCESS = r"""
+$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
+    Sort-Object CreationDate |
+    Select-Object -First 1
+if (-not $p) { Write-Output 'NONE'; exit 0 }
+Write-Output ('PID: ' + $p.ProcessId)
+Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'))
+Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
+"""
 
 
 def log(message: str) -> None:
@@ -174,6 +194,153 @@ def launch_with_pac() -> None:
     log("relaunched Blitz with fresh PAC")
 
 
+def process_age_seconds(created: str, now: float | None = None) -> float | None:
+    """Age of a process from diagnose's local-time CREATED stamp, or None."""
+    if not created:
+        return None
+    try:
+        started = time.mktime(time.strptime(created, "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return None
+    return max(0.0, (time.time() if now is None else now) - started)
+
+
+def main_process_info() -> dict | None:
+    """Return {pid, has_pac, age_seconds} for the Blitz main process.
+
+    One powershell CIM query with a 15 s timeout. Any failure (no process,
+    powershell missing, unparsable output) returns None; this never raises so
+    the session loop can fall back to the safe "defer" decision.
+    """
+    try:
+        from diagnose import parse_main_process
+    except Exception:  # noqa: BLE001 - optional sibling module
+        return None
+
+    exe = shutil.which("powershell") or "powershell"
+    try:
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", PS_MAIN_PROCESS],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = parse_main_process(proc.stdout)
+    except Exception:  # noqa: BLE001 - parsing is best effort
+        return None
+    if not info:
+        return None
+    return {
+        "pid": info.get("pid"),
+        "has_pac": info.get("has_pac"),
+        "age_seconds": process_age_seconds(info.get("created", "")),
+    }
+
+
+def decide_on_version_change(
+    *,
+    version_changed: bool,
+    has_pac: bool | None,
+    process_age_seconds: float | None,
+    grace_seconds: float,
+) -> str:
+    """Decide what to do when the installed version changed mid-session.
+
+    Returns one of:
+
+    * ``"none"``    - nothing to do (version unchanged, or PAC already applied)
+    * ``"restart"`` - the updater just relaunched a young, PAC-less process;
+                      rebuild + relaunch it now
+    * ``"defer"``   - a PAC-less process is old enough to be a live session, or
+                      we could not tell; leave it alone. The next launcher click
+                      restarts it safely.
+
+    Restarting an established session is never allowed: a mid-game restart is
+    worse than a few hours without blocking.
+    """
+    if not version_changed:
+        return "none"
+    if has_pac is True:
+        return "none"
+    if has_pac is False:
+        if process_age_seconds is not None and process_age_seconds < grace_seconds:
+            return "restart"
+        return "defer"
+    return "defer"
+
+
+def session_watch(
+    *,
+    version_fn,
+    info_fn,
+    pids_fn,
+    sync_fn,
+    clear_cache_fn,
+    stop_fn,
+    launch_fn,
+    log_fn=log,
+    sleep_fn=time.sleep,
+    poll_seconds: float = 300,
+    max_polls: int,
+    grace_seconds: float = 600,
+    started_version: str,
+) -> str:
+    """Poll the installed version for the rest of the session.
+
+    Every action is injected so tests can run hermetically. At most
+    ``max_polls`` iterations; the caller derives it from a hard time cap.
+
+    Outcomes: ``"app-closed"``, ``"restarted"``, ``"deferred"``,
+    ``"already-pac"``, ``"timeout"``.
+    """
+    for _ in range(max(0, max_polls)):
+        if not pids_fn():
+            log_fn("session watch: Blitz closed, stopping")
+            return "app-closed"
+
+        current = version_fn()
+        if current is not None and current != started_version:
+            info = info_fn() or {}
+            decision = decide_on_version_change(
+                version_changed=True,
+                has_pac=info.get("has_pac"),
+                process_age_seconds=info.get("age_seconds"),
+                grace_seconds=grace_seconds,
+            )
+            if decision == "restart":
+                log_fn(
+                    "session watch: version %s -> %s, young PAC-less process; "
+                    "rebuilding PAC and restarting" % (started_version, current)
+                )
+                sync_fn()
+                clear_cache_fn()
+                stop_fn()
+                launch_fn()
+                return "restarted"
+            if decision == "defer":
+                log_fn(
+                    "session watch: version %s -> %s but the running process is "
+                    "PAC-less and not freshly launched; deferring to the next "
+                    "launcher start" % (started_version, current)
+                )
+                return "deferred"
+            log_fn(
+                "session watch: version %s -> %s, running Blitz already has the "
+                "PAC; nothing to do" % (started_version, current)
+            )
+            return "already-pac"
+
+        sleep_fn(poll_seconds)
+
+    log_fn("session watch: poll cap reached, stopping")
+    return "timeout"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--asar", default=ASAR)
@@ -183,6 +350,11 @@ def main() -> int:
     ap.add_argument("--update-seconds", type=int, default=1800)
     ap.add_argument("--poll", type=int, default=4)
     ap.add_argument("--restart-grace", type=int, default=120)
+    ap.add_argument("--session", action="store_true")
+    ap.add_argument("--session-poll", type=int, default=300)
+    ap.add_argument("--session-max-seconds", type=int, default=28800)
+    ap.add_argument("--session-max-polls", type=int, default=None)
+    ap.add_argument("--session-grace", type=int, default=600)
     ap.add_argument("--disable", action="store_true")
     args = ap.parse_args()
 
@@ -213,6 +385,36 @@ def main() -> int:
 
     if verdict != "update":
         log("no pending update (%s), exiting" % (verdict or "no verdict"))
+        if verdict == "none" and args.session:
+            # Blitz checks for updates hourly. Keep watching the version for the
+            # rest of the session, but only a freshly relaunched PAC-less
+            # process is restarted (see decide_on_version_change). A missing
+            # verdict is deliberately not handled: a broken launch should not
+            # be babysat.
+            max_polls = args.session_max_polls
+            if max_polls is None:
+                max_polls = max(
+                    1, int(args.session_max_seconds / max(1, args.session_poll))
+                )
+            log(
+                "entering session watch (poll %ds, max %d polls, young-process "
+                "grace %ds)" % (args.session_poll, max_polls, args.session_grace)
+            )
+            outcome = session_watch(
+                version_fn=lambda: installed_version(args.asar),
+                info_fn=main_process_info,
+                pids_fn=blitz_pids,
+                sync_fn=sync_pac,
+                clear_cache_fn=clear_cache,
+                stop_fn=stop_blitz,
+                launch_fn=launch_with_pac,
+                log_fn=log,
+                poll_seconds=args.session_poll,
+                max_polls=max_polls,
+                grace_seconds=args.session_grace,
+                started_version=started_version,
+            )
+            log("session watch finished: %s" % outcome)
         return 0
 
     # Phase 2: an update is in progress. Wait for it to land.

@@ -243,6 +243,15 @@ installed:
      exits.
    - Blitz quits without updating - watcher exits.
 
+   Because Blitz checks for updates hourly, the watcher then enters session
+   watch (`--session`): it keeps polling the installed `app.asar` version for
+   up to 8 hours. If a mid-session update relaunches Blitz **without** the PAC,
+   only a freshly started process (younger than 10 minutes, so still at login)
+   is rebuilt and restarted. An older, possibly in-game session is left alone
+   and the next launcher click fixes it. The session watch logs its decision in
+   `build\update-watch.log` and never installs a scheduled task. Pass
+   `-NoSessionWatch` to keep the old short-lived watcher only.
+
    Activity is logged to `build\update-watch.log`. Pass `-NoWatch` to
    `launch_noads.ps1` to skip the update check for a single launch.
 

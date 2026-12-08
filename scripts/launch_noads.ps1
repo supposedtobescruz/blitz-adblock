@@ -13,7 +13,10 @@
 #     leave the caches alone
 #   * after launching, a short-lived watcher tails the app log: if Blitz finds an
 #     update it waits for the install, rebuilds the PAC and restarts Blitz.
-#     When no update is pending the watcher exits within seconds.
+#     When no update is pending the watcher exits within seconds, unless session
+#     watch is on (default): it then keeps polling for a mid-session update,
+#     restarting only a freshly relaunched, PAC-less Blitz. -NoSessionWatch
+#     disables that long-running part; -NoWatch skips the watcher entirely.
 #   * -UseLocalProxy switches to the opt-in loopback filtering proxy instead
 #     (fail-closed: Blitz is not started if the proxy cannot listen). PAC stays
 #     the default; proxy mode skips watch_update.py and needs a manual relaunch
@@ -23,6 +26,7 @@ param(
     [string]$Exe = (Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'),
     [string]$BlitzArgs = '',
     [switch]$NoWatch,
+    [switch]$NoSessionWatch,
     [switch]$UseLocalProxy,
     [switch]$NoDialog,
     [int]$ProxyPort = 0
@@ -307,8 +311,10 @@ Write-LauncherLog 'launched Blitz with PAC'
 if (-not $NoWatch) {
     $watch = Join-Path $Base 'watch_update.py'
     if ((Test-Path $watch) -and $pythonPath) {
+        $watchArgs = @($watch, '--since-bytes', $logSize)
+        if (-not $NoSessionWatch) { $watchArgs += '--session' }
         Start-Process -FilePath $pythonPath `
-            -ArgumentList @($watch, '--since-bytes', $logSize) `
+            -ArgumentList $watchArgs `
             -WindowStyle Hidden
     }
 }

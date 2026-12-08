@@ -87,3 +87,37 @@ every file round-trips byte-identically. As soon as the entry file content chang
 performs its update check, then exits with `crash.log` containing `E6 Error.`. The asar header carries
 per-file SHA-256 integrity metadata, and recomputing it did not help, so the rejection is most likely
 an app-level check rather than stock Electron asar integrity.
+
+## 2026-12-08: long-session update gap decision
+
+Evidence from the installed Blitz 3.0.35 `app.log`: the updater checks for
+updates **hourly**, not only at launch. The launch-time watcher used to exit as
+soon as it saw `Update ... is not available`, so an update that landed
+mid-session was installed by `quitAndInstall` and Blitz relaunched itself
+without the PAC. Blocking stayed down until the user clicked the launcher
+icon again.
+
+Decision (conservative): keep a session-mode watcher, no scheduled tasks.
+
+- When the launch verdict is `none` the watcher stays alive and polls the
+  installed `app.asar` version (`--session`, default poll 300 s).
+- On a version change it inspects the running main process (one CIM query):
+  - **young PAC-less process** (age < `--session-grace`, default 600 s): the
+    updater just relaunched it and the user is still at login. Rebuild the PAC,
+    clear the cache, stop and relaunch with the fresh PAC.
+  - **older PAC-less process**: treat it as a live session (possibly in-game)
+    and **defer**. A forced restart is never allowed; the next launcher click
+    fixes it.
+  - **PAC already present**: nothing to do.
+  - **process state unknown** (query failed / no age): defer.
+- Hard bounds: default `--session-max-seconds 28800` (8 h), derived poll cap.
+  A missing updater verdict is not watched: a broken launch still exits as
+  before.
+
+How to disable: `launch_noads.ps1 -NoSessionWatch` (keeps the original short
+launch watcher). `-NoWatch` still skips the watcher entirely.
+
+Limits: an in-game session that updates is left unblocked until the next
+launcher start by design; the 8 h cap means a session longer than that loses
+mid-session coverage; if PowerShell/CIM cannot determine the process age or
+PAC state the watcher defers rather than restarts.
