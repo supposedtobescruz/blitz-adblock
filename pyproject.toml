@@ -1,0 +1,25 @@
+[build-system]
+# setuptools is used only to make the repo installable as a dev dependency set.
+# The runtime is stdlib-only and the scripts are flat files under scripts/, so
+# there is nothing to build or package; py-modules/packages are empty on purpose.
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blitz-adblock"
+version = "0.1.0"
+description = "Blitz-only ad blocking via a process-scoped proxy PAC"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+# Tests use unittest; pytest is an optional runner used in CI.
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+# No distributable Python package: scripts/*.py are invoked directly.
+py-modules = []
+packages = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

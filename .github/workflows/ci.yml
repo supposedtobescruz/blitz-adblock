@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python }} tests
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dev runner
+        # pytest 8.x supports Python 3.9; pytest 9 dropped it.
+        run: python -m pip install --upgrade pip "pytest>=8,<9"
+
+      - name: Run unittest suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Run pytest suite
+        run: python -m pytest -q
+
+      - name: Check pyproject parses
+        run: python -c "import tomllib; tomllib.load(open('pyproject.toml','rb')); print('pyproject ok')"
+
+  powershell-check:
+    name: PowerShell parser and analyzer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse all scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem -Path scripts -Filter *.ps1 -Recurse) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            foreach ($parseError in $errors) {
+              Write-Host "::error file=$($file.FullName)::$($parseError.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "all scripts parse cleanly"
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Import-PowerShellDataFile -Path ./PSScriptAnalyzerSettings.psd1 | Out-Null
+          Invoke-ScriptAnalyzer -Path scripts -Recurse `
+            -Settings ./PSScriptAnalyzerSettings.psd1 `
+            -Severity Error, Warning -EnableExit
+
+  pac-determinism:
+    name: PAC determinism
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate PAC twice and compare hashes
+        shell: pwsh
+        run: |
+          $a = Join-Path $env:RUNNER_TEMP 'pac-a'
+          $b = Join-Path $env:RUNNER_TEMP 'pac-b'
+          python scripts/make_pac.py -o $a
+          python scripts/make_pac.py -o $b
+          $ha = (Get-FileHash (Join-Path $a 'blitz-min.pac') -Algorithm SHA256).Hash
+          $hb = (Get-FileHash (Join-Path $b 'blitz-min.pac') -Algorithm SHA256).Hash
+          Write-Host "run A: $ha"
+          Write-Host "run B: $hb"
+          if ($ha -ne $hb) {
+            Write-Host "::error::blitz-min.pac is not deterministic"
+            exit 1
+          }
+          Write-Host "blitz-min.pac is deterministic"

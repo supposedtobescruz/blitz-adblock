@@ -149,6 +149,31 @@ The script writes entries between `# BEGIN BLITZ NOADS` / `# END BLITZ NOADS`
 markers and backs up the hosts file to `%LOCALAPPDATA%\BlitzNoAds` before
 touching it.
 
+## Development / tests
+
+The Python code is stdlib-only and lives as flat files under `scripts/`. Tests
+are plain `unittest.TestCase` classes in `tests/` and run hermetically: temporary
+directories, no network, and no real Blitz install. The PAC evaluation tests
+skip themselves when Node is unavailable.
+
+```powershell
+python -m unittest discover -s tests -v
+# optional, if pytest is installed
+python -m pytest -q
+```
+
+CI (`.github/workflows/ci.yml`) runs on `windows-latest`:
+
+- the unittest and pytest suites on Python 3.9 and 3.12,
+- `tomllib` parse check of `pyproject.toml`,
+- a PowerShell parser pass over every `scripts/*.ps1` plus PSScriptAnalyzer
+  (`PSScriptAnalyzerSettings.psd1` at the repo root documents each excluded
+  style rule),
+- a PAC determinism check: generate `blitz-min.pac` twice and compare hashes.
+
+`pyproject.toml` only declares project metadata and the optional `dev` extra
+(`pytest`); nothing is built or packaged.
+
 ## Caveats
 
 - Blitz ships its own DoH configuration to `chrome.cloudflare-dns.com`, so hosts
