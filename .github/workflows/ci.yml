@@ -30,7 +30,15 @@ jobs:
         run: python -m pytest -q
 
       - name: Check pyproject parses
-        run: python -c "import tomllib; tomllib.load(open('pyproject.toml','rb')); print('pyproject ok')"
+        shell: pwsh
+        run: |
+          $version = python -c "import sys; print('%d.%d' % sys.version_info[:2])"
+          $parts = $version.Split('.')
+          if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 11)) {
+            Write-Host "Skipping tomllib check on Python $version (needs 3.11+; the Python 3.12 leg covers it)"
+            exit 0
+          }
+          python -c "import tomllib; tomllib.load(open('pyproject.toml','rb')); print('pyproject ok')"
 
   powershell-check:
     name: PowerShell parser and analyzer

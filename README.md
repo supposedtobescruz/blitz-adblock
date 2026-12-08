@@ -27,6 +27,7 @@ spikes.
 | `scripts/repair_shortcuts.ps1` | Silently restores the launcher wiring if a Blitz update reset the icons |
 | `scripts/clear_cache.ps1` | Moves Blitz Cache/Code Cache/Service Worker aside so cached ad creatives cannot render |
 | `scripts/verify.py` | Launches Blitz with the PAC, measures blocked ad requests and prints PASS/FAIL/INCONCLUSIVE |
+| `scripts/discover_domains.py` | Scans the Blitz cookie DB and netlog (read-only) for unlisted hosts and flags stale list entries for review |
 | `scripts/hosts_apply.ps1` | System-wide hosts file block (works, but affects every app) |
 | `scripts/hosts_revert.ps1` | Removes the managed hosts block |
 | `scripts/asar_inject.py` | asar rebuilder / injector; **experimental, rejected**, see findings |
@@ -135,6 +136,55 @@ installed:
 Note that syncing only re-encodes the domain list that is already checked in. It
 does not discover new ad domains; add those to `domains.txt` and the next sync
 picks them up.
+
+### Discovering new ad domains
+
+`scripts/discover_domains.py` reads the Blitz cookie database and the latest
+netlog, finds hosts that are not covered by `domains.txt`, and prints them as
+review candidates. It never edits `domains.txt` and never touches a running
+Blitz: the cookie DB is copied to a temporary directory first.
+
+```powershell
+python scripts\discover_domains.py
+# paste-ready lines for a human to review, not applied automatically:
+python scripts\discover_domains.py --emit-domain-lines
+# machine-readable report:
+python scripts\discover_domains.py --json --out build\discover.json
+```
+
+The default inputs are `%APPDATA%\Blitz\Network\Cookies`,
+`build\verify-netlog.json` (when present) and `domains.txt`. Add `--cookies`,
+`--netlog`, `--domains` or `--allowlist` to override them.
+
+An upstream corroboration flag is optional and fully offline. Download the
+lists once, then pass them in; rules are read as `||host^` entries:
+
+```powershell
+curl.exe -L -o build\easylist.txt https://easylist.to/easylist/easylist.txt
+curl.exe -L -o build\easyprivacy.txt https://easylist.to/easylist/easyprivacy.txt
+python scripts\discover_domains.py --easylist build\easylist.txt --easyprivacy build\easyprivacy.txt
+```
+
+Output has three parts:
+
+- **ADD-CANDIDATE** rows are corroborated by an upstream list, regardless of
+  observation count. **REVIEW** rows are not in the upstream lists but were
+  observed at least twice. **WEAK-REVIEW** rows were observed only once. Rows
+  are grouped by registrable domain with cookie/netlog counts and an `upstream`
+  yes/no flag. `--emit-domain-lines` prints
+  `domain  # cookies:N upstream:yes/no` lines for manual review.
+- **PRUNE-REVIEW** lists `domains.txt` entries whose registrable domain was not
+  seen in either source. This is review material only; absence is not proof
+  that a domain is dead.
+- A summary of observed, listed and covered domain counts.
+
+Blitz data partners and infrastructure (`blitz.gg`, `blitzapp.gg`, `iesdev.com`,
+`championselect.net`, `microsoft.com`, `googleapis.com`, `gstatic.com`,
+`windows.net`, `azureedge.net`) are allowlisted and never proposed for
+blocking. Add more with `--allowlist FILE` (one suffix per line, `#` comments
+allowed). Exit code is `0` when the scan completes, `2` when a source cannot be
+read.
+
 
 ### System-wide hosts block (aggressive, affects everything)
 
