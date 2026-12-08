@@ -203,17 +203,29 @@ hosts it allows. Keep the port local; do not expose it.
 - `watch_update.py` still relaunches with a PAC. Proxy mode skips that watcher;
   after a Blitz update, relaunch manually through `launch_noads.ps1
   -UseLocalProxy`.
-- The numbers below are **SYNTHETIC loopback measurements**, not a live Blitz
-  A/B. They time 20 blocked `CONNECT` attempts each on this Windows host. A
-  live comparison still requires a manual `python scripts\verify.py` run.
+- Synthetic loopback timing (20 blocked `CONNECT` attempts each):
+  PAC-style dead port `127.0.0.1:10009` mean 2037 ms vs local proxy 403 mean
+  3.9 ms. On this Windows host a closed loopback port returns
+  `WSAECONNREFUSED` after about 2 seconds, so the dead-port column mostly
+  measures that OS behaviour.
 
-| Attempt (20 each, loopback) | Mean | Max |
-|---|---:|---:|
-| PAC-style dead port `127.0.0.1:10009` | 2037 ms | 2057 ms |
-| Local proxy 403 | 3.9 ms | 22.2 ms |
+**Live A/B (2026-12-08, Blitz 3.0.36, 90 s per mode, cache cleared before
+each, netlog analysed with `verify.py` logic):**
 
-On this Windows host a closed loopback port returns `WSAECONNREFUSED` after
-about 2 seconds, so the dead-port column mostly measures that OS behaviour.
+| Mode | Ad requests blocked | Ad succeeded | Blitz requests | Verdict |
+|---|---:|---:|---:|---|
+| PAC (dead proxy) | 3/3 | 0 | 448 | INCONCLUSIVE (ad_total < 5) |
+| Local proxy | 3/3 | 0 | 519 | INCONCLUSIVE (ad_total < 5) |
+
+Both modes blocked the same boot-time ad hosts (`cmp.inmobi.com`,
+`dn0qt3r0xannq.cloudfront.net`, `live.primis.tech` — the last two also visible
+as `BLOCK CONNECT` lines in the proxy log) and otherwise let Blitz traffic
+through. On 3.0.36 the ad stack only fired 3 requests in 90 s, below
+`verify.py`'s `MIN_AD = 5` PASS threshold, so neither mode claims PASS; the
+meaningful result is 0 ad successes in both. Idle CPU was not measured (the
+measurement harness mis-parsed the locale-formatted CPU counters); treat CPU
+impact as unmeasured, not zero. A first attempt was discarded because Blitz
+auto-updated 3.0.35 -> 3.0.36 during the PAC window.
 
 ### Keeping the PAC current after a Blitz update
 
