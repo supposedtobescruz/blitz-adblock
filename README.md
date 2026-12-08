@@ -21,7 +21,8 @@ spikes.
 | `scripts/update_psl.py` | Refreshes the vendored Public Suffix List snapshot |
 | `scripts/sync_pac.py` | Rebuilds the PAC when the Blitz version or domain list changes |
 | `scripts/watch_update.py` | Watches one launch for a Blitz update, rebuilds PAC, restarts Blitz |
-| `scripts/launch_noads.ps1` | Starts Blitz with the PAC, process-scoped, syncing first |
+| `scripts/launch_noads.ps1` | Starts Blitz with the PAC (default, syncing first) or the optional local proxy, process-scoped |
+| `scripts/local_proxy.py` | Opt-in loopback filtering proxy behind `launch_noads.ps1 -UseLocalProxy` |
 | `scripts/make_shortcut.ps1` | Creates the desktop launcher shortcut |
 | `scripts/retarget_shortcuts.ps1` | Routes existing Blitz icons and the autostart Run value through the launcher |
 | `scripts/repair_shortcuts.ps1` | Silently restores the launcher wiring if a Blitz update reset the icons |
@@ -101,6 +102,62 @@ spikes.
    reports blocked vs. successful ad requests. A PASS needs at least 5 ad
    requests with every one blocked and a working Blitz CDN path; fewer ad
    requests print INCONCLUSIVE (exit code 3) instead of a false PASS.
+
+### Optional: local proxy mode
+
+The PAC path above stays the default. An opt-in prototype routes Blitz through
+a small loopback filtering proxy instead, which sees every `CONNECT host:port`
+line and can log blocked hosts:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\launch_noads.ps1 -UseLocalProxy
+# optional fixed port; 0 (default) lets the launcher pick a free loopback port
+powershell -ExecutionPolicy Bypass -File scripts\launch_noads.ps1 -UseLocalProxy -ProxyPort 18080
+```
+
+The launcher starts `scripts\local_proxy.py` hidden, waits until it accepts
+connections on `127.0.0.1:<port>`, and only then starts Blitz with
+`--proxy-server=127.0.0.1:<port> --disable-quic`. If the proxy cannot bind or
+answer, Blitz is **not** started (fail-closed). The proxy watches `Blitz.exe`
+and exits after it disappears; a 12-hour hard cap bounds orphan lifetime.
+Logs go to `build\local-proxy.log` (plus the hidden process output in
+`build\local-proxy.out` / `.err`). The proxy also runs standalone:
+
+```powershell
+python scripts\local_proxy.py --port 18080 --log build\local-proxy.log
+```
+
+It prints `PORT <n>` on stdout when `--port 0` is used. Blocked hosts are
+resolved with the same suffix/registrable-domain rules as `make_pac.py`; the
+Blitz allowlist (`blitz.gg`, `blitzapp.gg`, `iesdev.com`,
+`championselect.net`) always wins.
+
+**Threat model.** The proxy binds only to `127.0.0.1` and is not a security
+boundary. Any other process running as the same user can use it as a relay to
+hosts it allows. Keep the port local; do not expose it.
+
+**Limitations.**
+
+- QUIC must still be disabled (`--disable-quic`); UDP cannot traverse an HTTP
+  proxy.
+- The proxy is fail-closed: if it dies, Blitz has no network. Restart through
+  the launcher.
+- HTTPS is filtered by host only (no certificate MITM), so paths are not
+  inspected.
+- `watch_update.py` still relaunches with a PAC. Proxy mode skips that watcher;
+  after a Blitz update, relaunch manually through `launch_noads.ps1
+  -UseLocalProxy`.
+- The numbers below are **SYNTHETIC loopback measurements**, not a live Blitz
+  A/B. They time 20 blocked `CONNECT` attempts each on this Windows host. A
+  live comparison still requires a manual `python scripts\verify.py` run.
+
+| Attempt (20 each, loopback) | Mean | Max |
+|---|---:|---:|
+| PAC-style dead port `127.0.0.1:10009` | 2037 ms | 2057 ms |
+| Local proxy 403 | 3.9 ms | 22.2 ms |
+
+On this Windows host a closed loopback port returns `WSAECONNREFUSED` after
+about 2 seconds, so the dead-port column mostly measures that OS behaviour.
 
 ### Keeping the PAC current after a Blitz update
 
