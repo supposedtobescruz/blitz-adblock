@@ -6,12 +6,19 @@ stops it again and analyses the netlog. Restarts Blitz with the PAC at the end,
 so the user is left with a working, blocked app.
 
 Output (human readable):
-    ad requests failed:   17
-    ad requests refused:  0
-    blitz CDN requests:   572
+    ad requests seen:      17
+    ad requests blocked:   17
+    ad requests succeeded: 0
+    blitz CDN/app requests: 572
+    known tracker requests: 4
     result: PASS
 
-Exit codes: 0 = pass, 1 = ad requests succeeded or blitz CDN broken, 2 = error.
+A PASS requires at least MIN_AD (default 5) ad requests, all of them failed,
+and at least one Blitz request. Fewer ad requests are INCONCLUSIVE, not PASS.
+Known analytics/tracker hosts are counted separately and do not affect the ad
+counters.
+
+Exit codes: 0 = pass, 1 = fail, 2 = error, 3 = inconclusive.
 """
 
 from __future__ import annotations
@@ -29,6 +36,22 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "build"))
 DOMAINS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "domains.txt"))
 NETLOG = os.path.join(ROOT, "verify-netlog.json")
 
+MIN_AD = 5
+
+TRACKER_SUFFIXES = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "connect.facebook.net",
+    "bat.bing.com",
+    "analytics.tiktok.com",
+)
+
+PASS = "PASS"
+FAIL = "FAIL"
+INCONCLUSIVE = "INCONCLUSIVE"
+
+_DOMAINS_CACHE = None
+
 
 def kill_blitz(timeout: int = 15) -> None:
     subprocess.run(["taskkill", "/F", "/T", "/IM", "Blitz.exe"], capture_output=True, timeout=timeout)
@@ -44,17 +67,35 @@ def kill_blitz(timeout: int = 15) -> None:
         time.sleep(0.5)
 
 
-def blocked_domain(host: str) -> bool:
-    with open(DOMAINS, encoding="utf-8") as fh:
-        domains = {d.strip().lower() for d in fh if d.strip()}
-    parts = host.lower().split(".")
+def load_blocked_domains() -> frozenset:
+    """Load domains.txt once and cache it for the rest of the process."""
+    global _DOMAINS_CACHE
+    if _DOMAINS_CACHE is None:
+        with open(DOMAINS, encoding="utf-8") as fh:
+            _DOMAINS_CACHE = frozenset(
+                d.strip().lower().rstrip(".")
+                for d in fh
+                if d.strip() and not d.strip().startswith("#")
+            )
+    return _DOMAINS_CACHE
+
+
+def blocked_domain(host: str, domains=None) -> bool:
+    blocked = load_blocked_domains() if domains is None else domains
+    parts = host.lower().rstrip(".").split(".")
     for i in range(len(parts)):
-        if ".".join(parts[i:]) in domains:
+        if ".".join(parts[i:]) in blocked:
             return True
     return False
 
 
-def analyze(path: str) -> dict:
+def is_tracker(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == suffix or host.endswith("." + suffix) for suffix in TRACKER_SUFFIXES)
+
+
+def analyze(path: str, domains=None) -> dict:
+    blocked = load_blocked_domains() if domains is None else domains
     with open(path, encoding="utf-8", errors="replace") as fh:
         data = fh.read()
     ids: dict[str, str] = {}
@@ -68,7 +109,7 @@ def analyze(path: str) -> dict:
         if m_id and m_url:
             ids[m_id.group(1)] = m_url.group(1)
 
-    ad_fail = ad_102 = blitz = 0
+    ad_102 = blitz = tracker = 0
     ad_failing_ids = set()
     ad_ids = {}
     for src_id, url in ids.items():
@@ -76,7 +117,9 @@ def analyze(path: str) -> dict:
             host = url.split("/")[2].split(":")[0]
         except IndexError:
             continue
-        if blocked_domain(host):
+        if is_tracker(host):
+            tracker += 1
+        elif blocked_domain(host, blocked):
             ad_ids[src_id] = url
         elif host.endswith(("blitz.gg", "blitzapp.gg", "iesdev.com")):
             blitz += 1
@@ -94,7 +137,20 @@ def analyze(path: str) -> dict:
 
     ad_success = len(ad_ids) - len(ad_failing_ids)
     return {"ad_total": len(ad_ids), "ad_failed": len(ad_failing_ids),
-            "ad_refused": ad_102, "ad_success": ad_success, "blitz_requests": blitz}
+            "ad_refused": ad_102, "ad_success": ad_success, "blitz_requests": blitz,
+            "tracker_success": tracker}
+
+
+def classify_result(result: dict, min_ad: int = MIN_AD) -> str:
+    """Pure three-state classification used by main and the tests."""
+    total = int(result.get("ad_total", 0))
+    failed = int(result.get("ad_failed", 0))
+    blitz = int(result.get("blitz_requests", 0))
+    if total < min_ad:
+        return INCONCLUSIVE
+    if failed == total and blitz > 0:
+        return PASS
+    return FAIL
 
 
 def launch(netlog: str | None):
@@ -137,16 +193,28 @@ def main() -> int:
     try:
         result = analyze(NETLOG)
     except Exception as exc:  # noqa: BLE001
+        # Analysis failed but the user still needs a working, blocked Blitz.
         print(f"netlog analysis failed: {exc}", file=sys.stderr)
+        try:
+            launch(None)
+        except Exception as launch_exc:  # noqa: BLE001
+            print(f"relaunch failed: {launch_exc}", file=sys.stderr)
         return 2
 
-    print(f"ad requests seen:     {result['ad_total']}")
-    print(f"ad requests blocked:  {result['ad_failed']}")
-    print(f"ad requests succeeded:{result['ad_success']}")
+    print(f"ad requests seen:      {result['ad_total']}")
+    print(f"ad requests blocked:   {result['ad_failed']}")
+    print(f"ad requests succeeded: {result['ad_success']}")
     print(f"blitz CDN/app requests: {result['blitz_requests']}")
+    print(f"known tracker requests: {result['tracker_success']}")
 
-    ok = result["ad_success"] == 0 and result["blitz_requests"] > 0
-    print("result:", "PASS" if ok else "FAIL")
+    outcome = classify_result(result)
+    if outcome == INCONCLUSIVE:
+        print(
+            "result: INCONCLUSIVE (only %d ad requests, need at least %d)"
+            % (result["ad_total"], MIN_AD)
+        )
+    else:
+        print("result:", outcome)
 
     if not args.keep_log:
         try:
@@ -156,7 +224,7 @@ def main() -> int:
 
     # Leave a working, blocked Blitz running for the user.
     launch(None)
-    return 0 if ok else 1
+    return {PASS: 0, FAIL: 1, INCONCLUSIVE: 3}[outcome]
 
 
 if __name__ == "__main__":

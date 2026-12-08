@@ -14,9 +14,11 @@ spikes.
 
 | Path | Purpose |
 |---|---|
-| `domains.txt` | 427 ad, SSP and tracker domains observed in Blitz network traffic and cookies |
+| `domains.txt` | 426 ad, SSP and tracker domains observed in Blitz network traffic and cookies |
+| `data/public_suffix_list.dat` | Vendored Public Suffix List snapshot (MPL-2.0) used for eTLD+1 collapsing |
 | `docs/findings.md` | How the analysis was done, what was measured, what failed and why |
 | `scripts/make_pac.py` | Builds PAC files (full + compact) and the `data:` URL variant |
+| `scripts/update_psl.py` | Refreshes the vendored Public Suffix List snapshot |
 | `scripts/sync_pac.py` | Rebuilds the PAC when the Blitz version or domain list changes |
 | `scripts/watch_update.py` | Watches one launch for a Blitz update, rebuilds PAC, restarts Blitz |
 | `scripts/launch_noads.ps1` | Starts Blitz with the PAC, process-scoped, syncing first |
@@ -24,7 +26,7 @@ spikes.
 | `scripts/retarget_shortcuts.ps1` | Routes existing Blitz icons and the autostart Run value through the launcher |
 | `scripts/repair_shortcuts.ps1` | Silently restores the launcher wiring if a Blitz update reset the icons |
 | `scripts/clear_cache.ps1` | Moves Blitz Cache/Code Cache/Service Worker aside so cached ad creatives cannot render |
-| `scripts/verify.py` | Launches Blitz with the PAC, measures blocked ad requests and prints PASS/FAIL |
+| `scripts/verify.py` | Launches Blitz with the PAC, measures blocked ad requests and prints PASS/FAIL/INCONCLUSIVE |
 | `scripts/hosts_apply.ps1` | System-wide hosts file block (works, but affects every app) |
 | `scripts/hosts_revert.ps1` | Removes the managed hosts block |
 | `scripts/asar_inject.py` | asar rebuilder / injector; **experimental, rejected**, see findings |
@@ -95,7 +97,9 @@ spikes.
 
    DNS still resolves (the PAC decides, not DNS). For a full end-to-end check,
    run `python scripts\verify.py`; it launches Blitz, collects a netlog and
-   reports blocked vs. successful ad requests.
+   reports blocked vs. successful ad requests. A PASS needs at least 5 ad
+   requests with every one blocked and a working Blitz CDN path; fewer ad
+   requests print INCONCLUSIVE (exit code 3) instead of a false PASS.
 
 ### Keeping the PAC current after a Blitz update
 

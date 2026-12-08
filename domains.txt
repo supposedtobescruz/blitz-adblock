@@ -109,7 +109,6 @@ cm.mgid.com
 cmp.inmobi.com
 cognitivlabs.com
 colossusssp.com
-com.tr
 company-target.com
 config.aps.amazon-adsystem.com
 connatix.com
