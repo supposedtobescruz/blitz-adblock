@@ -71,6 +71,32 @@ spikes.
 
 ## Usage
 
+### Installer (Setup.exe)
+
+For a normal app-style install, download `BlitzNoAds-Setup-<version>.exe` from
+the [Releases](https://github.com/supposedtobescruz/blitz-adblock/releases)
+page and double-click it. Windows shows a UAC prompt (the installer elevates to
+write the shortcut wiring); accept it.
+
+What it does:
+
+- extracts the bundled app to `%LOCALAPPDATA%\BlitzNoAds\app` (no system-wide
+  files are added);
+- generates the PAC, retargets the existing Blitz shortcuts and the autostart
+  `Run` value through `launch_noads.ps1`, and creates a
+  `Blitz (no ads)` desktop shortcut;
+- registers an uninstall entry under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds`, so
+  **Settings > Apps > Installed apps > Blitz NoAds > Uninstall** restores the
+  original wiring via `scripts\uninstall.ps1`. The app folder under
+  `%LOCALAPPDATA%\BlitzNoAds\app` can then be deleted manually.
+
+The exe is unsigned, so SmartScreen may show "Windows protected your PC". Choose
+**More info > Run anyway** only if you built it yourself or trust the release
+source. To build it locally, run
+`powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`; the
+output lands in `build\installer\`.
+
 ### Blitz-scoped PAC
 
 1. Generate the PAC artifacts from the domain list:

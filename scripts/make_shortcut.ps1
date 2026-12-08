@@ -4,7 +4,8 @@
 # a ~5.7k character data: URL and does not fit in a .lnk Arguments field.
 param(
     [string]$Base = $PSScriptRoot,
-    [string]$Name = 'Blitz (no ads)'
+    [string]$Name = 'Blitz (no ads)',
+    [string]$DesktopDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,7 +18,10 @@ if (-not (Test-Path $launcher)) {
 }
 
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$desktop = [Environment]::GetFolderPath('Desktop')
+$desktop = $DesktopDir
+if ([string]::IsNullOrWhiteSpace($desktop)) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+}
 $lnk = Join-Path $desktop ($Name + '.lnk')
 
 $shell = New-Object -ComObject WScript.Shell

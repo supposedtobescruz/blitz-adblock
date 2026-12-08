@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Self-elevating `BlitzNoAds-Setup-<version>.exe` installer (embedded payload, `scripts/install.ps1`, uninstall entry, tag-driven release workflow).
+
 ## [0.1.0] - 2026-12-08
 
 First tagged snapshot of the research tooling. The PAC workflow is the
