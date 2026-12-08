@@ -24,13 +24,28 @@ param(
     [string]$BlitzArgs = '',
     [switch]$NoWatch,
     [switch]$UseLocalProxy,
+    [switch]$NoDialog,
     [int]$ProxyPort = 0
 )
 
 $ErrorActionPreference = 'Stop'
 
+function Show-FatalDialog([string]$Message) {
+    if ($NoDialog) {
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [void][System.Windows.Forms.MessageBox]::Show($Message, 'BlitzNoAds', 'OK', 'Error')
+    }
+    catch {
+        $null = $_
+    }
+}
+
 if (-not (Test-Path $Exe)) {
     Write-Error "Blitz.exe not found: $Exe"
+    Show-FatalDialog "Blitz.exe not found: $Exe"
     exit 1
 }
 
@@ -38,7 +53,10 @@ $buildDir = Join-Path $Base '..\build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $log = Join-Path $buildDir 'sync.log'
 
+. (Join-Path $Base 'log_rotate.ps1')
+
 function Write-LauncherLog([string]$Message) {
+    [void](Rotate-LogFile -Path $log)
     "[$(Get-Date -Format 's')] $Message" | Add-Content -Path $log -Encoding UTF8
 }
 
@@ -124,9 +142,11 @@ if (-not $UseLocalProxy) {
                 'cannot be generated. ' + (Get-PythonMissingMessage)
             Write-LauncherLog $message
             Write-Error $message
+            Show-FatalDialog $message
             exit 1
         }
         Write-Error "PAC URL missing: $pacUrlFile (run make_pac.py first)"
+        Show-FatalDialog "PAC URL missing: $pacUrlFile (run make_pac.py first)"
         exit 1
     }
     if (-not $pythonPath) {
@@ -257,6 +277,7 @@ if ($UseLocalProxy) {
             try { Stop-Process -Id $proxyProc.Id -Force } catch { $null = $_ }
         }
         Write-Error "local proxy failed to listen on 127.0.0.1:$proxyPort; Blitz not started"
+        Show-FatalDialog "local proxy failed to listen on 127.0.0.1:$proxyPort; Blitz not started"
         exit 1
     }
 

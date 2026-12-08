@@ -35,6 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 
+from logutil import rotate_log  # noqa: E402
+
 ASAR = os.path.join(
     os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "resources", "app.asar"
 )
@@ -49,6 +51,7 @@ UPDATE_FOUND = ("found version", "downloading update", "update downloaded", "upd
 
 
 def log(message: str) -> None:
+    rotate_log(WATCH_LOG)
     try:
         os.makedirs(os.path.dirname(WATCH_LOG), exist_ok=True)
         with open(WATCH_LOG, "a", encoding="utf-8") as fh:

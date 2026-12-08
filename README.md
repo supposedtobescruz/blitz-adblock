@@ -22,6 +22,9 @@ spikes.
 | `scripts/update_psl.py` | Refreshes the vendored Public Suffix List snapshot |
 | `scripts/sync_pac.py` | Rebuilds the PAC when the Blitz version or domain list changes |
 | `scripts/watch_update.py` | Watches one launch for a Blitz update, rebuilds PAC, restarts Blitz |
+| `scripts/diagnose.py` | Prints a paste-safe diagnostic report: versions, PAC age, running-process flags, recent log lines |
+| `scripts/log_rotate.ps1` | Dot-sourceable log rotation helper used by the launcher (1 MB, 3 backups) |
+| `scripts/logutil.py` | Same rotation policy for the Python watcher log |
 | `scripts/launch_noads.ps1` | Starts Blitz with the PAC (default, syncing first) or the optional local proxy, process-scoped |
 | `scripts/python_resolve.ps1` | Finds a real Python 3 (`py` launcher or `python.exe`), rejecting the Microsoft Store stub |
 | `scripts/local_proxy.py` | Opt-in loopback filtering proxy behind `launch_noads.ps1 -UseLocalProxy` |
@@ -243,6 +246,10 @@ installed:
    Activity is logged to `build\update-watch.log`. Pass `-NoWatch` to
    `launch_noads.ps1` to skip the update check for a single launch.
 
+`build\sync.log` and `build\update-watch.log` rotate at 1 MB and keep three
+backups (`.1` newest, `.3` oldest), so long-running installs do not accumulate
+an unbounded log.
+
 Note that syncing only re-encodes the domain list that is already checked in. It
 does not discover new ad domains; add those to `domains.txt` and the next sync
 picks them up.
@@ -264,6 +271,31 @@ change with the update watcher disabled so only the launch path is measured:
 ```powershell
 Measure-Command { powershell -NoProfile -ExecutionPolicy Bypass -File scripts\launch_noads.ps1 -NoWatch }
 ```
+
+### Diagnosing a launch
+
+`scripts\diagnose.py` prints a plain-text report of the current install. It is
+read-only, informational, and exits 0 even when parts cannot be determined:
+
+```powershell
+python scripts\diagnose.py
+# override the paths used by the report
+python scripts\diagnose.py --build-dir build --domains domains.txt
+```
+
+It covers the Blitz exe/asar and version, the PAC URL file and its age, the
+state file and domain count, the running Blitz main process (pid, creation
+time, whether `--proxy-pac-url` / `--proxy-server` is present), the wiring
+state entry counts, the last five lines of `build\sync.log` and
+`build\update-watch.log`, and the Python interpreter in use. For a live
+shortcut/registry check it points at
+`powershell -File scripts\retarget_shortcuts.ps1 -DryRun`.
+
+The output never includes PAC contents, domain lists or netlog URLs, so it is
+safe to paste into an issue. `build\verify-netlog.json` is different: it
+contains the full request URLs (including query strings) from a verification
+run. Do not paste that file into a public issue; share the `diagnose.py` output
+instead.
 
 ### Discovering new ad domains
 

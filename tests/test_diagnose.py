@@ -1,0 +1,264 @@
+"""Hermetic tests for diagnose.py.
+
+The asar fixture is built from scratch with struct/json, like test_sync_pac.py.
+No real Blitz install, process or powershell call is needed: process text is
+injected straight into the pure parsers.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import diagnose  # noqa: E402
+
+
+def build_asar(path: str, version: str) -> None:
+    """Write a minimal asar archive containing package.json at the root."""
+    package = json.dumps({"name": "blitz-test", "version": version}).encode("utf-8")
+    header = {"files": {"package.json": {"offset": "0", "size": str(len(package))}}}
+    raw = json.dumps(header).encode("utf-8")
+    padded = raw + b"\0" * ((-len(raw)) % 4)
+    total = 8 + len(padded)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<IIII", 4, total, total - 8, len(raw)))
+        fh.write(padded)
+        fh.write(package)
+
+
+RUNNING_WITH_PAC = (
+    "PID: 4242\n"
+    "CREATED: 2026-12-08 10:00:00\n"
+    "PAC: True\n"
+    "SERVER: False\n"
+)
+RUNNING_WITHOUT_PAC = (
+    "PID: 4243\n"
+    "CREATED: 2026-12-08 10:01:00\n"
+    "PAC: False\n"
+    "SERVER: False\n"
+)
+RUNNING_WITH_PROXY = (
+    "PID: 4244\n"
+    "CREATED: 2026-12-08 10:02:00\n"
+    "PAC: False\n"
+    "SERVER: True\n"
+)
+POWERSHELL_FAILURE = "Get-CimInstance : Access is denied.\nAt line:1 char:1\n"
+
+
+class ParseMainProcessTests(unittest.TestCase):
+    def test_running_with_pac(self):
+        info = diagnose.parse_main_process(RUNNING_WITH_PAC)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["pid"], 4242)
+        self.assertTrue(info["has_pac"])
+        self.assertFalse(info["has_proxy_server"])
+
+    def test_running_without_pac(self):
+        info = diagnose.parse_main_process(RUNNING_WITHOUT_PAC)
+        self.assertIsNotNone(info)
+        self.assertFalse(info["has_pac"])
+        self.assertFalse(info["has_proxy_server"])
+
+    def test_running_with_proxy_server(self):
+        info = diagnose.parse_main_process(RUNNING_WITH_PROXY)
+        self.assertIsNotNone(info)
+        self.assertFalse(info["has_pac"])
+        self.assertTrue(info["has_proxy_server"])
+
+    def test_none_output_parses_to_none(self):
+        self.assertIsNone(diagnose.parse_main_process("NONE"))
+        self.assertIsNone(diagnose.parse_main_process(""))
+
+    def test_powershell_failure_text_parses_to_none(self):
+        self.assertIsNone(diagnose.parse_main_process(POWERSHELL_FAILURE))
+
+
+class CollectRunningTests(unittest.TestCase):
+    def test_with_pac_text(self):
+        out = "\n".join(diagnose.collect_running(RUNNING_WITH_PAC))
+        self.assertIn("pid 4242", out)
+        self.assertIn("--proxy-pac-url: yes", out)
+        self.assertIn("--proxy-server: no", out)
+
+    def test_none_text(self):
+        out = "\n".join(diagnose.collect_running("NONE"))
+        self.assertIn("no Blitz main process running", out)
+
+    def test_failure_text_is_unknown(self):
+        out = "\n".join(diagnose.collect_running(POWERSHELL_FAILURE))
+        self.assertIn("unknown", out)
+
+    def test_query_failure_is_unknown(self):
+        out = "\n".join(diagnose.collect_running(None))
+        self.assertIn("unknown (powershell query failed)", out)
+
+
+class FixtureTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.build = os.path.join(self.tmp, "build")
+        os.makedirs(self.build)
+        self.asar = os.path.join(self.tmp, "app.asar")
+        self.domains = os.path.join(self.tmp, "domains.txt")
+        self.exe = os.path.join(self.tmp, "Blitz.exe")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, path: str, text: str) -> None:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_collect_blitz_version_and_paths(self):
+        build_asar(self.asar, "9.8.7")
+        self._write(self.exe, "exe")
+        out = "\n".join(diagnose.collect_blitz(self.exe, self.asar))
+        self.assertIn("version: 9.8.7", out)
+        self.assertIn("Blitz.exe", out)
+        self.assertIn("app.asar", out)
+
+    def test_collect_blitz_missing_asar_reports_unknown(self):
+        out = "\n".join(diagnose.collect_blitz(self.exe, self.asar))
+        self.assertIn("version: unknown", out)
+        self.assertIn("(missing)", out)
+
+    def test_collect_pac_reports_state_age_and_domains(self):
+        pac = os.path.join(self.build, "blitz-pac-url.txt")
+        self._write(pac, "data:,function FindProxyForURL(){}")
+        self._write(
+            os.path.join(self.build, ".state.json"),
+            json.dumps({"version": "3.0.35", "domain_count": 426}),
+        )
+        self._write(self.domains, "# fixture\nads.example.com\ntracker.example.net\n")
+
+        out = "\n".join(diagnose.collect_pac(self.build, self.domains))
+        self.assertIn("blitz-pac-url.txt", out)
+        self.assertIn("min old", out)
+        self.assertIn("version 3.0.35, 426 domains", out)
+        self.assertIn("(2 entries)", out)
+
+    def test_collect_pac_missing_state_and_domains_error(self):
+        out = "\n".join(diagnose.collect_pac(self.build, self.domains))
+        self.assertIn("(missing)", out)
+        self.assertIn("(error:", out)
+
+    def test_collect_logs_tails_last_lines(self):
+        self._write(
+            os.path.join(self.build, "sync.log"),
+            "".join("line %d\n" % i for i in range(1, 10)),
+        )
+        out = "\n".join(diagnose.collect_logs(self.build))
+        self.assertIn("line 9", out)
+        self.assertIn("line 5", out)
+        self.assertNotIn("line 4", out)
+        self.assertIn("update-watch.log (missing)", out)
+
+    def test_collect_wiring_counts_entries(self):
+        self._write(
+            os.path.join(self.build, "wiring-state.json"),
+            json.dumps(
+                {"version": 1, "shortcuts": [{"path": "a"}, {"path": "b"}], "runValues": [{"name": "x"}]}
+            ),
+        )
+        out = "\n".join(diagnose.collect_wiring(self.build))
+        self.assertIn("2 shortcuts, 1 Run values", out)
+        self.assertIn("retarget_shortcuts.ps1 -DryRun", out)
+
+    def test_main_prints_sections_with_injected_process(self):
+        build_asar(self.asar, "1.2.3")
+        self._write(self.exe, "exe")
+        self._write(os.path.join(self.build, "blitz-pac-url.txt"), "data:,")
+        self._write(
+            os.path.join(self.build, ".state.json"),
+            json.dumps({"version": "1.2.3", "domain_count": 1}),
+        )
+        self._write(self.domains, "ads.example.com\n")
+        self._write(os.path.join(self.build, "sync.log"), "hello launcher\n")
+        self._write(os.path.join(self.build, "wiring-state.json"), "{}")
+
+        argv = [
+            "diagnose.py",
+            "--build-dir",
+            self.build,
+            "--domains",
+            self.domains,
+            "--asar",
+            self.asar,
+            "--exe",
+            self.exe,
+        ]
+        buffer = io.StringIO()
+        with mock.patch.object(diagnose, "query_main_process", return_value=RUNNING_WITH_PAC):
+            with mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(buffer):
+                    code = diagnose.main()
+
+        self.assertEqual(code, 0)
+        out = buffer.getvalue()
+        for expected in (
+            "== Blitz ==",
+            "version: 1.2.3",
+            "== PAC / domains ==",
+            "min old",
+            "== Running Blitz ==",
+            "pid 4242",
+            "== Wiring ==",
+            "== Logs ==",
+            "hello launcher",
+            "== Python ==",
+            sys.version.split()[0],
+        ):
+            self.assertIn(expected, out)
+
+    def test_main_does_not_fail_on_missing_build_dir(self):
+        build_asar(self.asar, "1.2.3")
+        missing_build = os.path.join(self.tmp, "nope")
+        argv = [
+            "diagnose.py",
+            "--build-dir",
+            missing_build,
+            "--domains",
+            self.domains,
+            "--asar",
+            self.asar,
+            "--exe",
+            self.exe,
+        ]
+        buffer = io.StringIO()
+        with mock.patch.object(diagnose, "query_main_process", return_value="NONE"):
+            with mock.patch.object(sys, "argv", argv):
+                with contextlib.redirect_stdout(buffer):
+                    code = diagnose.main()
+        self.assertEqual(code, 0)
+        self.assertIn("no Blitz main process running", buffer.getvalue())
+
+
+class TailLinesTests(unittest.TestCase):
+    def test_large_file_reads_only_the_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "big.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("old\n" + "x" * 200000 + "\nnewest\n")
+            lines = diagnose.tail_lines(path, 2, limit=1024)
+            self.assertEqual(lines[-1], "newest")
+
+    def test_missing_file_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(diagnose.tail_lines(os.path.join(tmp, "nope.log")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Print an informational diagnostic report for a BlitzNoAds install.
+
+The report is plain text and safe to paste into a public issue: it lists
+paths, versions, sizes, ages, process flags and the last log lines, but never
+the contents of the PAC files or a netlog (netlogs contain full URLs).
+
+Usage:
+    python scripts\\diagnose.py
+    python scripts\\diagnose.py --build-dir build --domains domains.txt
+
+Exit codes: 0 = report printed (even when parts are unknown), 2 = bad args.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+sys.path.insert(0, HERE)
+
+DEFAULT_ASAR = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "resources", "app.asar"
+)
+DEFAULT_EXE = os.path.join(
+    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "Blitz.exe"
+)
+DEFAULT_BUILD = os.path.join(ROOT, "build")
+DEFAULT_DOMAINS = os.path.join(ROOT, "domains.txt")
+
+TAIL_BYTES = 65536
+TAIL_LINES = 5
+
+# Runs in one hidden powershell. Prints a small key/value block so the parser
+# below stays format-tolerant and unit-testable without a real Blitz.
+PS_QUERY = r"""
+$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
+    Sort-Object CreationDate |
+    Select-Object -First 1
+if (-not $p) { Write-Output 'NONE'; exit 0 }
+Write-Output ('PID: ' + $p.ProcessId)
+Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'))
+Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
+Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server'))
+"""
+
+
+def _short_error(exc: BaseException) -> str:
+    text = ("%s: %s" % (type(exc).__name__, exc)).replace("\r", " ").replace("\n", " ")
+    return text[:200]
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:120]
+    return ""
+
+
+def _yesno(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def _age_minutes(path: str) -> int:
+    try:
+        return max(0, int((time.time() - os.path.getmtime(path)) // 60))
+    except OSError:
+        return 0
+
+
+def describe_file(path: str) -> str:
+    """``path (N bytes, M min old)`` or ``path (missing)``."""
+    if not os.path.exists(path):
+        return "%s (missing)" % path
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        return "%s (unreadable: %s)" % (path, _short_error(exc))
+    return "%s (%d bytes, %d min old)" % (path, size, _age_minutes(path))
+
+
+def tail_lines(path: str, count: int = TAIL_LINES, limit: int = TAIL_BYTES) -> list[str]:
+    """Return up to ``count`` trailing lines, reading at most ``limit`` bytes."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - limit))
+            data = fh.read()
+    except OSError:
+        return []
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if not lines:
+        return []
+    return lines[-count:] if count > 0 else []
+
+
+def parse_main_process(text: str) -> dict | None:
+    """Parse the PS_QUERY block. None when no main process was reported."""
+    if not text:
+        return None
+    pid = re.search(r"(?im)^\s*PID:\s*(\d+)\s*$", text)
+    if not pid:
+        return None
+    created = re.search(r"(?im)^\s*CREATED:\s*(.+?)\s*$", text)
+    pac = re.search(r"(?im)^\s*PAC:\s*(true|false|1|0)\s*$", text)
+    server = re.search(r"(?im)^\s*SERVER:\s*(true|false|1|0)\s*$", text)
+
+    def flag(match) -> bool:
+        return bool(match) and match.group(1).lower() in ("true", "1")
+
+    return {
+        "pid": int(pid.group(1)),
+        "created": created.group(1) if created else "",
+        "has_pac": flag(pac),
+        "has_proxy_server": flag(server),
+    }
+
+
+def query_main_process(timeout: float = 15.0) -> str | None:
+    """Run the one CIM query. None when powershell itself failed."""
+    exe = shutil.which("powershell") or "powershell"
+    try:
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", PS_QUERY],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def collect_blitz(exe: str, asar: str) -> list[str]:
+    lines = ["== Blitz ==", "  exe: %s" % describe_file(exe), "  asar: %s" % describe_file(asar)]
+    try:
+        from sync_pac import blitz_version
+
+        version = blitz_version(asar)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must continue
+        version = "unknown (%s)" % _short_error(exc)
+    lines.append("  version: %s" % version)
+    return lines
+
+
+def collect_pac(build_dir: str, domains_path: str) -> list[str]:
+    lines = ["== PAC / domains =="]
+    lines.append("  pac url: %s" % describe_file(os.path.join(build_dir, "blitz-pac-url.txt")))
+
+    state_path = os.path.join(build_dir, ".state.json")
+    if not os.path.exists(state_path):
+        lines.append("  state: %s (missing)" % state_path)
+    else:
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            lines.append(
+                "  state: %s (version %s, %s domains)"
+                % (state_path, state.get("version", "?"), state.get("domain_count", "?"))
+            )
+        except (OSError, ValueError) as exc:
+            lines.append("  state: %s (unreadable: %s)" % (state_path, _short_error(exc)))
+
+    try:
+        from make_pac import load_domains
+
+        domains = load_domains(domains_path)
+        lines.append("  domains: %s (%d entries)" % (domains_path, len(domains)))
+    except Exception as exc:  # noqa: BLE001 - diagnostics must continue
+        lines.append("  domains: %s (error: %s)" % (domains_path, _short_error(exc)))
+    return lines
+
+
+def collect_running(text: str | None) -> list[str]:
+    lines = ["== Running Blitz =="]
+    if text is None:
+        lines.append("  unknown (powershell query failed)")
+        return lines
+    stripped = text.strip()
+    if not stripped:
+        lines.append("  unknown (empty powershell output)")
+        return lines
+    if stripped.splitlines()[0].strip().upper() == "NONE":
+        lines.append("  no Blitz main process running")
+        return lines
+
+    info = parse_main_process(text)
+    if info is None:
+        lines.append("  unknown (%s)" % _first_line(stripped))
+        return lines
+    lines.append("  pid %d, started %s" % (info["pid"], info["created"] or "unknown"))
+    lines.append("  --proxy-pac-url: %s" % _yesno(info["has_pac"]))
+    lines.append("  --proxy-server: %s" % _yesno(info["has_proxy_server"]))
+    return lines
+
+
+def collect_wiring(build_dir: str) -> list[str]:
+    lines = ["== Wiring =="]
+    state_path = os.path.join(build_dir, "wiring-state.json")
+    if not os.path.exists(state_path):
+        lines.append("  state: %s (missing)" % state_path)
+    else:
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            shortcuts = len(state.get("shortcuts") or [])
+            run_values = len(state.get("runValues") or [])
+            lines.append(
+                "  state: %s (%d shortcuts, %d Run values)"
+                % (state_path, shortcuts, run_values)
+            )
+        except (OSError, ValueError) as exc:
+            lines.append("  state: %s (unreadable: %s)" % (state_path, _short_error(exc)))
+    lines.append(
+        "  live check: powershell -ExecutionPolicy Bypass -File "
+        "scripts\\retarget_shortcuts.ps1 -DryRun"
+    )
+    return lines
+
+
+def collect_logs(build_dir: str) -> list[str]:
+    lines = ["== Logs =="]
+    for name in ("sync.log", "update-watch.log"):
+        path = os.path.join(build_dir, name)
+        if not os.path.exists(path):
+            lines.append("  %s (missing)" % path)
+            continue
+        tail = tail_lines(path)
+        if not tail:
+            lines.append("  %s (empty)" % path)
+            continue
+        lines.append("  %s (last %d lines):" % (path, len(tail)))
+        for line in tail:
+            lines.append("    " + line)
+    return lines
+
+
+def collect_python() -> list[str]:
+    return [
+        "== Python ==",
+        "  executable: %s" % sys.executable,
+        "  version: %s" % sys.version.split()[0],
+    ]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Print a paste-safe BlitzNoAds diagnostic report."
+    )
+    ap.add_argument("--build-dir", default=DEFAULT_BUILD)
+    ap.add_argument("--domains", default=DEFAULT_DOMAINS)
+    ap.add_argument("--asar", default=DEFAULT_ASAR)
+    ap.add_argument("--exe", default=DEFAULT_EXE)
+    ap.add_argument("--timeout", type=float, default=15.0)
+    args = ap.parse_args()
+
+    build_dir = os.path.abspath(args.build_dir)
+    sections = [
+        collect_blitz(args.exe, args.asar),
+        collect_pac(build_dir, args.domains),
+        collect_running(query_main_process(args.timeout)),
+        collect_wiring(build_dir),
+        collect_logs(build_dir),
+        collect_python(),
+    ]
+
+    out: list[str] = []
+    for index, section in enumerate(sections):
+        if index:
+            out.append("")
+        out.extend(section)
+    print("\n".join(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
