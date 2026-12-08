@@ -34,8 +34,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$dialogEnabled = -not $NoDialog
+
 function Show-FatalDialog([string]$Message) {
-    if ($NoDialog) {
+    if (-not $dialogEnabled) {
         return
     }
     try {
@@ -60,7 +62,7 @@ $log = Join-Path $buildDir 'sync.log'
 . (Join-Path $Base 'log_rotate.ps1')
 
 function Write-LauncherLog([string]$Message) {
-    [void](Rotate-LogFile -Path $log)
+    [void](Move-LogFile -Path $log)
     "[$(Get-Date -Format 's')] $Message" | Add-Content -Path $log -Encoding UTF8
 }
 

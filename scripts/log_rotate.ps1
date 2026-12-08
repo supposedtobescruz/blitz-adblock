@@ -6,10 +6,10 @@
 #
 # Usage:
 #   . (Join-Path $PSScriptRoot 'log_rotate.ps1')
-#   [void](Rotate-LogFile -Path $log)
+#   [void](Move-LogFile -Path $log)
 param()
 
-function Rotate-LogFile {
+function Move-LogFile {
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path,

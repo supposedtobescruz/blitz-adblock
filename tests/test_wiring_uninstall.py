@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -71,6 +72,12 @@ HAS_COM = _com_available()
 
 def _quote(value):
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def _canonical(path):
+    # GitHub's Windows runners hand out 8.3 paths (RUNNER~1) while COM and
+    # PowerShell report the long form, so compare resolved, case-folded paths.
+    return os.path.normcase(str(Path(path).resolve()))
 
 
 def _create_shortcut(lnk, target, arguments, working_directory, description):
@@ -187,8 +194,8 @@ class WiringUninstallTests(unittest.TestCase):
             state = _read_state(state_path)
             self.assertEqual(len(state["shortcuts"]), 1)
             entry = state["shortcuts"][0]
-            self.assertEqual(entry["path"], lnk)
-            self.assertEqual(entry["targetPath"], fake_exe)
+            self.assertEqual(_canonical(entry["path"]), _canonical(lnk))
+            self.assertEqual(_canonical(entry["targetPath"]), _canonical(fake_exe))
             self.assertEqual(entry["arguments"], "--autostart")
             self.assertEqual(entry["description"], "original fake shortcut")
 
@@ -205,7 +212,10 @@ class WiringUninstallTests(unittest.TestCase):
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
             still_wired = _read_shortcut(lnk)
-            self.assertEqual(still_wired["TargetPath"], retargeted["TargetPath"])
+            self.assertEqual(
+                _canonical(still_wired["TargetPath"]),
+                _canonical(retargeted["TargetPath"]),
+            )
             self.assertEqual(still_wired["Arguments"], retargeted["Arguments"])
             self.assertTrue(os.path.exists(state_path))
 
@@ -221,7 +231,7 @@ class WiringUninstallTests(unittest.TestCase):
             self.assertEqual(real.returncode, 0, real.stderr)
 
             restored = _read_shortcut(lnk)
-            self.assertEqual(restored["TargetPath"], fake_exe)
+            self.assertEqual(_canonical(restored["TargetPath"]), _canonical(fake_exe))
             self.assertEqual(restored["Arguments"], "--autostart")
             self.assertFalse(os.path.exists(state_path))
             archives = glob.glob(os.path.join(tmp, "wiring-state.restored-*.json"))

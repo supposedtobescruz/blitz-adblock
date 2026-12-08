@@ -57,7 +57,7 @@ class LogRotateTests(unittest.TestCase):
         result = self._run_snippet(
             [
                 ". " + _ps_quote(LOG_ROTATE),
-                "$r = Rotate-LogFile -Path %s -MaxBytes 100 -Backups 3" % _ps_quote(self.log),
+                "$r = Move-LogFile -Path %s -MaxBytes 100 -Backups 3" % _ps_quote(self.log),
                 "Write-Output ('RESULT:' + $r)",
             ]
         )
@@ -71,7 +71,7 @@ class LogRotateTests(unittest.TestCase):
         result = self._run_snippet(
             [
                 ". " + _ps_quote(LOG_ROTATE),
-                "$r = Rotate-LogFile -Path %s -MaxBytes 100 -Backups 3" % _ps_quote(self.log),
+                "$r = Move-LogFile -Path %s -MaxBytes 100 -Backups 3" % _ps_quote(self.log),
                 "Write-Output ('RESULT:' + $r)",
             ]
         )
