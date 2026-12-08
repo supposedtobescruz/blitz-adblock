@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in the launcher, PAC, proxy, or scripts does not work as documented.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Everything you paste here is public, so remove
+        anything you are not comfortable sharing before submitting.
+
+  - type: input
+    id: blitz-version
+    attributes:
+      label: Blitz version
+      description: The Blitz version reported by `python scripts\diagnose.py`.
+      placeholder: "3.0.35"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong, and what you expected instead.
+      placeholder: Describe the actual and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands or clicks that trigger the problem.
+      placeholder: |
+        1. powershell -ExecutionPolicy Bypass -File scripts\launch_noads.ps1
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnose-output
+    attributes:
+      label: diagnose.py output
+      description: |
+        Run `python scripts\diagnose.py` and paste the complete output here.
+        It is read-only and designed to be paste-safe.
+      render: text
+      placeholder: |
+        $ python scripts\diagnose.py
+        <paste the output here>
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        > **Do not paste `build\verify-netlog.json` or full request URLs into
+        > this issue.** The netlog contains complete URLs, including query
+        > strings and third-party identifiers. Share the `diagnose.py` output
+        > instead.
+
+  - type: input
+    id: os-version
+    attributes:
+      label: Windows and PowerShell version
+      description: Windows edition/build and `$PSVersionTable.PSVersion`.
+      placeholder: "Windows 11 23H2, PowerShell 5.1"
+    validations:
+      required: true

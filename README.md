@@ -407,4 +407,10 @@ CI (`.github/workflows/ci.yml`) runs on `windows-latest`:
 
 ## License
 
-No license. Research notes published as-is.
+Released under the MIT License; see [LICENSE](LICENSE) for the full text.
+
+The vendored Public Suffix List snapshot in `data/public_suffix_list.dat` is
+distributed under MPL-2.0 (see [data/README.md](data/README.md)); EasyList and
+EasyPrivacy are not redistributed here - `scripts/discover_domains.py` only
+reads local copies when you pass `--easylist` / `--easyprivacy`, and those
+lists keep their own licenses.
