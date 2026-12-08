@@ -144,7 +144,40 @@ class MainIntegrationTests(unittest.TestCase):
         marker = os.path.join(self.out, ".cache-clear")
         self.assertTrue(os.path.exists(marker))
         with open(marker, encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "1.2.4")
+            self.assertEqual(fh.read(), "version 1.2.3 -> 1.2.4")
+
+    def test_domain_digest_change_same_version_marks_cache_clear(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        marker = os.path.join(self.out, ".cache-clear")
+        os.remove(marker)
+        with open(self.domains, "w", encoding="utf-8") as fh:
+            fh.write("# fixture\nads.example.com\ntracker.example.net\n")
+        self.assertEqual(self._run(), 0)
+        with open(marker, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "domains changed")
+
+    def test_force_without_change_writes_no_marker(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        marker = os.path.join(self.out, ".cache-clear")
+        os.remove(marker)
+        self.assertEqual(self._run("--force"), 0)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_first_run_without_state_marks_cache_clear(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        with open(os.path.join(self.out, ".cache-clear"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "first run")
+
+    def test_up_to_date_short_circuit_writes_no_marker(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        marker = os.path.join(self.out, ".cache-clear")
+        os.remove(marker)
+        self.assertEqual(self._run(), 0)
+        self.assertFalse(os.path.exists(marker))
 
     def test_missing_asar_exits_1(self):
         self.assertEqual(self._run(), 1)

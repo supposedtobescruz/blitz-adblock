@@ -7,8 +7,10 @@
 #     post-update relaunch) it restarts Blitz so the PAC actually applies
 #   * if a newer PAC exists than the running process, it restarts Blitz too
 #   * repairs the launcher wiring of the known icons if a Blitz update reset them
-#   * clears stale Blitz HTTP caches on every launch so cached ad creatives
-#     cannot render even before the PAC can block them
+#   * clears stale Blitz HTTP caches once per version or domain-list change
+#     (sync_pac.py writes build\.cache-clear), so cached ad creatives cannot
+#     render even before the PAC can block them; launches without a marker
+#     leave the caches alone
 #   * after launching, a short-lived watcher tails the app log: if Blitz finds an
 #     update it waits for the install, rebuilds the PAC and restarts Blitz.
 #     When no update is pending the watcher exits within seconds.
@@ -182,11 +184,11 @@ if (Test-Path $repair) {
     }
 }
 
-# --- clear stale caches before launch ------------------------------------------
+# --- clear stale caches when sync_pac.py requested it ---------------------------
 $clear = Join-Path $Base 'clear_cache.ps1'
 if (Test-Path $clear) {
     try {
-        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $clear -Force 2>&1
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $clear 2>&1
         foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
     }
     catch {

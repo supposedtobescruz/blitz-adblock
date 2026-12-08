@@ -2,8 +2,9 @@
 # before an update cannot render. The folders are moved into a timestamped
 # backup under %LOCALAPPDATA%\BlitzNoAds, not deleted.
 #
-# Normally called automatically by launch_noads.ps1 after a version change
-# (sync_pac.py writes build\.cache-clear in that case). Can also be forced.
+# Normally called automatically by launch_noads.ps1 after a version or
+# domain-list change (sync_pac.py writes build\.cache-clear in that case).
+# Without the marker it does nothing; -Force skips that check.
 param(
     [string]$BlitzDir = (Join-Path $env:APPDATA 'Blitz'),
     [string]$BackupDir = (Join-Path $env:LOCALAPPDATA 'BlitzNoAds'),

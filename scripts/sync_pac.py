@@ -110,6 +110,7 @@ def main() -> int:
     os.makedirs(out_dir, exist_ok=True)
 
     previous_version = state.get("version")
+    previous_digest = state.get("domains")
     pac = full_pac(domains)
     mini = compact_pac(domains)
     url = data_url(mini)
@@ -130,12 +131,27 @@ def main() -> int:
             indent=2,
         )
 
-    if previous_version and previous_version != version:
+    # Ask the launcher to clear the HTTP caches only when something the cached
+    # creatives depend on changed. Missing or corrupt state (first ever regen)
+    # counts as a first run: a clean cache then is safe and costs one backup
+    # move. --force with unchanged version and digest regenerates the PAC but
+    # writes no marker, because no input changed.
+    first_run = previous_version is None and previous_digest is None
+    reasons = []
+    if first_run:
+        reasons.append("first run")
+    else:
+        if previous_version != version:
+            reasons.append("version %s -> %s" % (previous_version, version))
+        if previous_digest != digest:
+            reasons.append("domains changed")
+
+    if reasons:
         marker = os.path.join(out_dir, ".cache-clear")
         try:
             with open(marker, "w", encoding="utf-8") as fh:
-                fh.write(version)
-            print("note: Blitz %s -> %s, cache-clear marker written" % (previous_version, version))
+                fh.write("; ".join(reasons))
+            print("note: %s, cache-clear marker written" % "; ".join(reasons))
         except OSError as exc:
             print("note: could not write %s: %s" % (marker, exc))
 

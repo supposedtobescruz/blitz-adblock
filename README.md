@@ -194,6 +194,24 @@ Note that syncing only re-encodes the domain list that is already checked in. It
 does not discover new ad domains; add those to `domains.txt` and the next sync
 picks them up.
 
+### Cache clearing
+
+Blitz keeps an HTTP cache, a code cache and a Service Worker cache under
+`%APPDATA%\Blitz`. Cached ad creatives can render before the PAC blocks a
+request, so the launcher moves those folders to a timestamped backup under
+`%LOCALAPPDATA%\BlitzNoAds`. Clearing now happens once per Blitz version or
+`domains.txt` change instead of on every launch: `sync_pac.py` writes
+`build\.cache-clear` only when the version or domain digest changed (the first
+sync also writes it), and `clear_cache.ps1` no-ops when that marker is absent.
+A normal launch therefore leaves the caches in place and does not pay the move.
+
+To time the difference, compare launches before and after a version or domain
+change with the update watcher disabled so only the launch path is measured:
+
+```powershell
+Measure-Command { powershell -NoProfile -ExecutionPolicy Bypass -File scripts\launch_noads.ps1 -NoWatch }
+```
+
 ### Discovering new ad domains
 
 `scripts/discover_domains.py` reads the Blitz cookie database and the latest
