@@ -18,10 +18,12 @@ spikes.
 | `data/public_suffix_list.dat` | Vendored Public Suffix List snapshot (MPL-2.0) used for eTLD+1 collapsing |
 | `docs/findings.md` | How the analysis was done, what was measured, what failed and why |
 | `scripts/make_pac.py` | Builds PAC files (full + compact) and the `data:` URL variant |
+| `scripts/make_pac.ps1` | PowerShell port of `make_pac.py` for machines without Python (byte-identical output) |
 | `scripts/update_psl.py` | Refreshes the vendored Public Suffix List snapshot |
 | `scripts/sync_pac.py` | Rebuilds the PAC when the Blitz version or domain list changes |
 | `scripts/watch_update.py` | Watches one launch for a Blitz update, rebuilds PAC, restarts Blitz |
 | `scripts/launch_noads.ps1` | Starts Blitz with the PAC (default, syncing first) or the optional local proxy, process-scoped |
+| `scripts/python_resolve.ps1` | Finds a real Python 3 (`py` launcher or `python.exe`), rejecting the Microsoft Store stub |
 | `scripts/local_proxy.py` | Opt-in loopback filtering proxy behind `launch_noads.ps1 -UseLocalProxy` |
 | `scripts/make_shortcut.ps1` | Creates the desktop launcher shortcut |
 | `scripts/retarget_shortcuts.ps1` | Routes existing Blitz icons and the autostart Run value through the launcher |
@@ -47,6 +49,21 @@ spikes.
 - Patching `app.asar` does not work. The app exits with `crash.log` = `E6 Error.`
   when the entry bundle changes, even with recomputed integrity metadata.
 
+## Prerequisites
+
+- Windows 10 or 11.
+- Blitz installed at the default per-user path
+  (`%LOCALAPPDATA%\Programs\Blitz\Blitz.exe`). A different install location
+  works too: pass `-Exe` to `launch_noads.ps1`.
+- Python 3.9 or newer for the default PAC workflow (`make_pac.py`,
+  `sync_pac.py`, `watch_update.py`, `verify.py`). Install it from
+  https://www.python.org/downloads/; both the `py` launcher and a real
+  `python.exe` on `PATH` are detected. The Microsoft Store `python.exe`
+  App Execution Alias is a stub and is rejected - install the python.org
+  build and, if needed, turn the alias off under Settings > Apps > Advanced
+  app settings > App execution aliases.
+- PowerShell 5.1 or newer (the one bundled with Windows 10/11 is fine).
+
 ## Usage
 
 ### Blitz-scoped PAC
@@ -59,6 +76,9 @@ spikes.
 
    Output goes to `build\`: `blitz.pac` (readable), `blitz-min.pac` (compact
    regex), `blitz-pac-url.txt` (percent-encoded `data:` URL, ~5.7k characters).
+
+   No Python installed? `powershell -ExecutionPolicy Bypass -File
+   scripts\make_pac.ps1` writes byte-identical files.
 
 2. Create a desktop shortcut that starts Blitz with the PAC:
 

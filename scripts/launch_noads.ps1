@@ -76,23 +76,15 @@ function ConvertTo-QuotedArgument([string]$Value) {
     return '"' + ($Value -replace '"', '\"') + '"'
 }
 
-function Resolve-Python {
-    $cache = Join-Path $buildDir 'python-path.txt'
-    if (Test-Path $cache) {
-        $cached = (Get-Content $cache -Raw).Trim()
-        if ($cached -and (Test-Path $cached)) { return $cached }
+function Get-PythonMissingMessage {
+    $message = 'Python 3 not found. Install Python 3.9+ from ' +
+        'https://www.python.org/downloads/ (the ''py'' launcher or a real ' +
+        'python.exe on PATH both work; the Microsoft Store stub is not usable).'
+    if (Test-Path (Join-Path $Base 'make_pac.ps1')) {
+        $message += ' You can also generate the PAC files without Python via ' +
+            'scripts\make_pac.ps1.'
     }
-    $command = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $command) { return $null }
-    try {
-        $exe = (& $command.Source -c "import sys; print(sys.executable)").Trim()
-    }
-    catch {
-        return $null
-    }
-    if (-not $exe -or -not (Test-Path $exe)) { return $null }
-    Set-Content -Path $cache -Value $exe -Encoding ASCII
-    return $exe
+    return $message
 }
 
 function Get-BlitzMainProcess {
@@ -102,7 +94,9 @@ function Get-BlitzMainProcess {
         Select-Object -First 1
 }
 
-$pythonPath = Resolve-Python
+. (Join-Path $Base 'python_resolve.ps1')
+
+$pythonPath = Get-BlitzPython -CacheDir $buildDir
 
 if (-not $UseLocalProxy) {
     # --- keep the PAC current before launch -------------------------------
@@ -125,8 +119,20 @@ if (-not $UseLocalProxy) {
         if (Test-Path $candidate) { $pacUrlFile = $candidate; break }
     }
     if (-not (Test-Path $pacUrlFile)) {
+        if (-not $pythonPath) {
+            $message = 'No PAC files found and Python 3 is missing, so they ' +
+                'cannot be generated. ' + (Get-PythonMissingMessage)
+            Write-LauncherLog $message
+            Write-Error $message
+            exit 1
+        }
         Write-Error "PAC URL missing: $pacUrlFile (run make_pac.py first)"
         exit 1
+    }
+    if (-not $pythonPath) {
+        Write-LauncherLog ('WARNING: using an existing PAC that may be stale; ' +
+            'scripts\sync_pac.py cannot rebuild it because Python 3 is missing. ' +
+            (Get-PythonMissingMessage))
     }
 
     $pacUrl = (Get-Content $pacUrlFile -Raw).Trim()
@@ -207,7 +213,7 @@ if ($UseLocalProxy) {
         exit 1
     }
     if (-not $pythonPath) {
-        Write-Error 'Python is required for local proxy mode'
+        Write-Error ('Python 3 is required for local proxy mode. ' + (Get-PythonMissingMessage))
         exit 1
     }
 

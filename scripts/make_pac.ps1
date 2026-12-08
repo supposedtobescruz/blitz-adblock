@@ -1,0 +1,225 @@
+# PowerShell port of scripts/make_pac.py.
+#
+# Byte-for-byte parity for all three outputs is the acceptance criterion
+# (tests/test_make_pac_ps_parity.py). Keep the algorithms in lockstep with the
+# Python version: first-seen dedupe, lowercase, trailing-dot strip, label
+# validation, Public Suffix List rejection, registrable-domain (eTLD+1)
+# collapsing with implicit "*" and exception rules, ordinal sort, Python
+# re.escape-compatible alternation, and urllib.parse.quote-compatible
+# percent-encoding.
+#
+# Newlines: Python opens the outputs in text mode, so "\n" becomes the platform
+# newline (CRLF on Windows). The same translation happens here at write time.
+
+param(
+    [string]$Domains = (Join-Path $PSScriptRoot '..\domains.txt'),
+    [string]$Out = (Join-Path $PSScriptRoot '..\build')
+)
+
+$ErrorActionPreference = 'Stop'
+
+$BlockProxy = 'PROXY 127.0.0.1:10009'
+$PslPath = Join-Path $PSScriptRoot '..\data\public_suffix_list.dat'
+$DataUrlPrefix = 'data:application/x-ns-proxy-autoconfig,'
+
+function Read-PslRuleSet([string]$Path) {
+    $exact = New-Object 'System.Collections.Generic.HashSet[string]'
+    $wildcard = New-Object 'System.Collections.Generic.HashSet[string]'
+    $exception = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($raw in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+        $line = $raw.Trim()
+        if (-not $line -or $line.StartsWith('//')) { continue }
+        $rule = ($line -split '\s+')[0].ToLowerInvariant()
+        if ($rule.StartsWith('!')) {
+            [void]$exception.Add($rule.Substring(1))
+        }
+        elseif ($rule.StartsWith('*.')) {
+            [void]$wildcard.Add($rule.Substring(2))
+        }
+        else {
+            [void]$exact.Add($rule)
+        }
+    }
+    return @{ Exact = $exact; Wildcard = $wildcard; Exception = $exception }
+}
+
+function ConvertTo-Host([string]$Value) {
+    $hostName = $Value.Trim().ToLowerInvariant()
+    if ($hostName.EndsWith('.')) { $hostName = $hostName.Substring(0, $hostName.Length - 1) }
+    return $hostName
+}
+
+function Assert-ValidHost([string]$HostName) {
+    if (-not $HostName) { throw 'empty hostname' }
+    if ($HostName.Length -gt 253) { throw "hostname too long: $HostName" }
+    foreach ($label in $HostName.Split('.')) {
+        if (-not $label) { throw "empty label in hostname: $HostName" }
+        if ($label.Length -gt 63) { throw "label too long in hostname: $HostName" }
+        if ($label -cnotmatch '^[a-z0-9_-]+$') {
+            throw "invalid character in hostname: $HostName"
+        }
+    }
+}
+
+function Get-PublicSuffixLength([string[]]$Labels, $Rules) {
+    $count = $Labels.Length
+    $best = 0
+    for ($i = 0; $i -lt $count; $i++) {
+        $candidate = ($Labels[$i..($count - 1)] -join '.')
+        if ($Rules.Exception.Contains($candidate)) { return $count - $i - 1 }
+        if ($Rules.Exact.Contains($candidate)) {
+            $length = $count - $i
+            if ($length -gt $best) { $best = $length }
+        }
+    }
+    for ($i = 0; $i -lt ($count - 1); $i++) {
+        $tail = ($Labels[($i + 1)..($count - 1)] -join '.')
+        if ($Rules.Wildcard.Contains($tail)) {
+            $length = $count - $i
+            if ($length -gt $best) { $best = $length }
+        }
+    }
+    if ($best) { return $best }
+    return 1
+}
+
+function Test-PublicSuffix([string]$HostName, $Rules) {
+    $hostName = ConvertTo-Host $HostName
+    Assert-ValidHost $hostName
+    $labels = $hostName.Split('.')
+    return ($labels.Length -le (Get-PublicSuffixLength $labels $Rules))
+}
+
+function Get-RegistrableDomain([string]$HostName, $Rules) {
+    $hostName = ConvertTo-Host $HostName
+    Assert-ValidHost $hostName
+    $labels = $hostName.Split('.')
+    $suffixLength = Get-PublicSuffixLength $labels $Rules
+    if ($labels.Length -le $suffixLength) { return $hostName }
+    return ($labels[($labels.Length - $suffixLength - 1)..($labels.Length - 1)] -join '.')
+}
+
+function Read-DomainList([string]$Path, $Rules) {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $domains = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
+        $raw = $line.Trim()
+        if (-not $raw -or $raw.StartsWith('#')) { continue }
+        $domain = ConvertTo-Host $raw
+        Assert-ValidHost $domain
+        if (Test-PublicSuffix $domain $Rules) {
+            throw "public suffix in domain list: $domain"
+        }
+        if ($seen.Add($domain)) { [void]$domains.Add($domain) }
+    }
+    return $domains
+}
+
+function Get-BaseDomainList([string[]]$DomainList, $Rules) {
+    $bases = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($domain in $DomainList) {
+        [void]$bases.Add((Get-RegistrableDomain $domain $Rules))
+    }
+    $sorted = [string[]]@($bases)
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    return , $sorted
+}
+
+function ConvertTo-RegexEscaped([string]$Value) {
+    # Mirrors Python's re.escape (_special_chars_map): prefix backslash to
+    # ()[]{}?*+-|^$\.&~# and to whitespace characters.
+    $special = '()[]{}?*+-|^$\.&~# '
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($special.IndexOf($ch) -ge 0 -or [char]::IsWhiteSpace($ch)) {
+            [void]$builder.Append([char]92)
+        }
+        [void]$builder.Append($ch)
+    }
+    return $builder.ToString()
+}
+
+function New-FullPac([string[]]$DomainList) {
+    $entries = @($DomainList | ForEach-Object { '"' + $_ + '"' })
+    $arrayText = $entries -join (",`n  ")
+    $text = '// Blitz ad block - only effective when passed via --proxy-pac-url' + "`n"
+    $text += 'var BLOCKED = [' + "`n" + '  ' + $arrayText + "`n" + '];' + "`n"
+    $text += 'function FindProxyForURL(url, host) {' + "`n"
+    $text += '  host = host.toLowerCase().replace(/\.$/, "");' + "`n"
+    $text += '  for (var i = 0; i < BLOCKED.length; i++) {' + "`n"
+    $text += '    var d = BLOCKED[i];' + "`n"
+    $text += '    if (host === d || host.slice(-(d.length + 1)) === "." + d) {' + "`n"
+    $text += '      return "' + $BlockProxy + '";' + "`n"
+    $text += '    }' + "`n"
+    $text += '  }' + "`n"
+    $text += '  return "DIRECT";' + "`n"
+    $text += '}' + "`n"
+    return $text
+}
+
+function New-CompactPac([string[]]$DomainList, $Rules) {
+    $bases = Get-BaseDomainList $DomainList $Rules
+    $alternation = @($bases | ForEach-Object { ConvertTo-RegexEscaped $_ }) -join '|'
+    return (
+        'function FindProxyForURL(u,h){h=h.toLowerCase().replace(/\.$/,"");' +
+        'return/(^|\.)(' + $alternation + ')$/.test(h)?"' + $BlockProxy + '":"DIRECT"}'
+    )
+}
+
+function ConvertTo-DataUrl([string]$Pac) {
+    # urllib.parse.quote(safe="-._~!$&'()*+,;=:@/?"), UTF-8, uppercase %XX.
+    $safe = '-._~!$&''()*+,;=:@/?'
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Pac)
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($b in $bytes) {
+        $isAlnum = (($b -ge 48 -and $b -le 57) -or
+            ($b -ge 65 -and $b -le 90) -or
+            ($b -ge 97 -and $b -le 122))
+        if ($isAlnum -or $safe.IndexOf([char]$b) -ge 0) {
+            [void]$builder.Append([char]$b)
+        }
+        else {
+            [void]$builder.Append(('%' + ('{0:X2}' -f $b)))
+        }
+    }
+    return $DataUrlPrefix + $builder.ToString()
+}
+
+try {
+    $rules = Read-PslRuleSet $PslPath
+    $domainList = @(Read-DomainList $Domains $rules)
+}
+catch {
+    [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")
+    exit 1
+}
+
+if ($domainList.Length -eq 0) {
+    [Console]::Error.WriteLine("no domains in $Domains")
+    exit 1
+}
+
+[void][System.IO.Directory]::CreateDirectory($Out)
+
+$fullPac = New-FullPac $domainList
+$compactPac = New-CompactPac $domainList $rules
+$dataUrl = ConvertTo-DataUrl $compactPac
+
+$outputs = [ordered]@{
+    'blitz.pac' = $fullPac
+    'blitz-min.pac' = $compactPac
+    'blitz-pac-url.txt' = $dataUrl
+}
+
+$newline = [System.Environment]::NewLine
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+foreach ($name in $outputs.Keys) {
+    $text = $outputs[$name]
+    $path = Join-Path $Out $name
+    $onDisk = $text.Replace("`n", $newline)
+    [System.IO.File]::WriteAllText($path, $onDisk, $utf8NoBom)
+    Write-Output ('{0,-18} {1,6} bytes' -f $name, $text.Length)
+}
+
+Write-Output ('domains={0} bases={1}' -f $domainList.Length,
+    (Get-BaseDomainList $domainList $rules).Length)
