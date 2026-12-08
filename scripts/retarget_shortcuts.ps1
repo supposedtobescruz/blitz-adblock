@@ -2,8 +2,10 @@
 # always applied, no matter which icon is used (desktop, Start Menu, taskbar
 # pin, autostart registry value).
 #
-# Original shortcut targets and the Run value are backed up under build\ before
-# being changed. Running the script twice is harmless.
+# Original shortcut targets and the Run value are recorded once in
+# build\wiring-state.json before being changed. Running the script twice is
+# harmless and keeps the first-seen originals. -DryRun changes nothing, so it
+# does not write the state file either.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\retarget_shortcuts.ps1
@@ -11,15 +13,23 @@
 param(
     [string]$Base = $PSScriptRoot,
     [switch]$DryRun,
-    [switch]$SkipAutostart
+    [switch]$SkipAutostart,
+    [string[]]$ShortcutDirs = @(),
+    [string]$StatePath = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'wiring_state.ps1')
+if (-not $ShortcutDirs) {
+    $ShortcutDirs = Get-WiringShortcutDirs
+}
+if ([string]::IsNullOrWhiteSpace($StatePath)) {
+    $StatePath = Get-WiringStatePath -Base $Base
+}
+
 $buildDir = Join-Path $Base '..\build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
-$shortcutBackup = Join-Path $buildDir 'shortcut-backup.txt'
-$autostartBackup = Join-Path $buildDir 'autostart-backup.txt'
 
 $launcher = Join-Path $Base 'launch_noads.ps1'
 if (-not (Test-Path $launcher)) {
@@ -31,20 +41,10 @@ $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $launcherArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
 
-$dirs = @(
-    [Environment]::GetFolderPath('Desktop'),
-    [Environment]::GetFolderPath('Programs'),
-    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'),
-    (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'),
-    (Join-Path $env:PROGRAMDATA 'Microsoft\Windows\Start Menu\Programs'),
-    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'),
-    (Join-Path $env:PROGRAMDATA 'Microsoft\Windows\Start Menu\Programs\StartUp')
-) | Select-Object -Unique
-
 $shell = New-Object -ComObject WScript.Shell
 $changed = 0
 
-foreach ($dir in $dirs) {
+foreach ($dir in $ShortcutDirs) {
     if (-not (Test-Path $dir)) { continue }
     Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
         $path = $_.FullName
@@ -54,11 +54,16 @@ foreach ($dir in $dirs) {
         if ($target -eq $powershell) { return }
         if ($shortcut.Arguments -like '*launch_noads.ps1*') { return }
 
-        "$path`t$target`t$($shortcut.Arguments)" | Add-Content -Path $shortcutBackup -Encoding UTF8
         if ($DryRun) {
             Write-Host "would retarget: $path"
             return
         }
+
+        Save-WiringShortcut -StatePath $StatePath -Path $path `
+            -TargetPath $target -Arguments ([string]$shortcut.Arguments) `
+            -WorkingDirectory ([string]$shortcut.WorkingDirectory) `
+            -IconLocation ([string]$shortcut.IconLocation) `
+            -Description ([string]$shortcut.Description)
 
         $shortcut.TargetPath = $powershell
         $shortcut.Arguments = $launcherArgs
@@ -81,7 +86,6 @@ if (-not $SkipAutostart) {
             if ($value -notlike '*Blitz.exe*') { continue }
             if ($value -like '*launch_noads.ps1*') { continue }
 
-            "$($property.Name)`t$value" | Add-Content -Path $autostartBackup -Encoding UTF8
             $extra = ''
             if ($value -match '--autostart') { $extra = ' -BlitzArgs "--autostart"' }
             $newValue = '"' + $powershell + '" ' + $launcherArgs + $extra
@@ -89,6 +93,7 @@ if (-not $SkipAutostart) {
                 Write-Host "would update Run value: $($property.Name) = $newValue"
                 continue
             }
+            Save-WiringRunValue -StatePath $StatePath -Name $property.Name -Value $value
             Set-ItemProperty -Path $runKey -Name $property.Name -Value $newValue
             Write-Host "updated Run value: $($property.Name)"
             $script:changed++

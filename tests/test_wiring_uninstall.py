@@ -1,0 +1,303 @@
+"""Round-trip tests for the JSON wiring state and scripts/uninstall.ps1.
+
+Everything runs against temporary directories and a per-test HKCU harness key.
+The tests never touch the real Desktop, Start Menu shortcuts or Run key.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import uuid
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+RETARGET = os.path.join(SCRIPTS, "retarget_shortcuts.ps1")
+UNINSTALL = os.path.join(SCRIPTS, "uninstall.ps1")
+
+POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+
+
+def _run(args, timeout=180):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def _ps(command, timeout=180):
+    return _run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            command,
+        ],
+        timeout=timeout,
+    )
+
+
+def _ps_script(path, extra_args, timeout=180):
+    return _run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            path,
+        ]
+        + list(extra_args),
+        timeout=timeout,
+    )
+
+
+def _com_available():
+    if not POWERSHELL:
+        return False
+    try:
+        proc = _ps("New-Object -ComObject WScript.Shell | Out-Null; Write-Output OK", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and "OK" in proc.stdout
+
+
+HAS_COM = _com_available()
+
+
+def _quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _create_shortcut(lnk, target, arguments, working_directory, description):
+    script = "\n".join(
+        [
+            "$shell = New-Object -ComObject WScript.Shell",
+            "$shortcut = $shell.CreateShortcut(%s)" % _quote(lnk),
+            "$shortcut.TargetPath = %s" % _quote(target),
+            "$shortcut.Arguments = %s" % _quote(arguments),
+            "$shortcut.WorkingDirectory = %s" % _quote(working_directory),
+            "$shortcut.Description = %s" % _quote(description),
+            "$shortcut.Save()",
+        ]
+    )
+    proc = _ps(script)
+    if proc.returncode != 0:
+        raise AssertionError("shortcut creation failed: %s\n%s" % (proc.stdout, proc.stderr))
+
+
+def _read_shortcut(lnk):
+    script = "\n".join(
+        [
+            "$shell = New-Object -ComObject WScript.Shell",
+            "$shortcut = $shell.CreateShortcut(%s)" % _quote(lnk),
+            "[pscustomobject]@{",
+            "    TargetPath = $shortcut.TargetPath",
+            "    Arguments = $shortcut.Arguments",
+            "} | ConvertTo-Json -Compress",
+        ]
+    )
+    proc = _ps(script)
+    if proc.returncode != 0:
+        raise AssertionError("shortcut read failed: %s\n%s" % (proc.stdout, proc.stderr))
+    return json.loads(proc.stdout)
+
+
+def _read_state(path):
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    shortcuts = data.get("shortcuts") or []
+    if isinstance(shortcuts, dict):
+        shortcuts = [shortcuts]
+    run_values = data.get("runValues") or []
+    if isinstance(run_values, dict):
+        run_values = [run_values]
+    data["shortcuts"] = shortcuts
+    data["runValues"] = run_values
+    return data
+
+
+def _write_state(path, shortcuts, run_values):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {"version": 1, "shortcuts": shortcuts, "runValues": run_values},
+            fh,
+        )
+
+
+def _read_registry_value(key, name):
+    script = "Write-Output ([string](Get-ItemPropertyValue -Path %s -Name %s))" % (
+        _quote(key),
+        _quote(name),
+    )
+    proc = _ps(script)
+    if proc.returncode != 0:
+        raise AssertionError("registry read failed: %s\n%s" % (proc.stdout, proc.stderr))
+    return proc.stdout.rstrip("\r\n")
+
+
+@unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+class WiringUninstallTests(unittest.TestCase):
+    def _unique_launcher_name(self):
+        # Never the real "Blitz (no ads)" name: the test must not touch the Desktop.
+        return "BlitzWireTest-" + uuid.uuid4().hex
+
+    def test_shortcut_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_blitz_dir = os.path.join(tmp, "Blitz")
+            os.makedirs(fake_blitz_dir)
+            fake_exe = os.path.join(fake_blitz_dir, "Blitz.exe")
+            with open(fake_exe, "wb") as fh:
+                fh.write(b"")
+
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            _create_shortcut(
+                lnk,
+                fake_exe,
+                "--autostart",
+                fake_blitz_dir,
+                "original fake shortcut",
+            )
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            retarget = _ps_script(
+                RETARGET,
+                [
+                    "-Base",
+                    SCRIPTS,
+                    "-ShortcutDirs",
+                    shortcuts_dir,
+                    "-StatePath",
+                    state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(retarget.returncode, 0, retarget.stderr)
+
+            retargeted = _read_shortcut(lnk)
+            self.assertIn("powershell", retargeted["TargetPath"].lower())
+            self.assertIn("launch_noads.ps1", retargeted["Arguments"])
+
+            state = _read_state(state_path)
+            self.assertEqual(len(state["shortcuts"]), 1)
+            entry = state["shortcuts"][0]
+            self.assertEqual(entry["path"], lnk)
+            self.assertEqual(entry["targetPath"], fake_exe)
+            self.assertEqual(entry["arguments"], "--autostart")
+            self.assertEqual(entry["description"], "original fake shortcut")
+
+            dry_run_name = self._unique_launcher_name()
+            dry = _ps_script(
+                UNINSTALL,
+                [
+                    "-StatePath",
+                    state_path,
+                    "-DryRun",
+                    "-LauncherShortcutName",
+                    dry_run_name,
+                ],
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            still_wired = _read_shortcut(lnk)
+            self.assertEqual(still_wired["TargetPath"], retargeted["TargetPath"])
+            self.assertEqual(still_wired["Arguments"], retargeted["Arguments"])
+            self.assertTrue(os.path.exists(state_path))
+
+            real = _ps_script(
+                UNINSTALL,
+                [
+                    "-StatePath",
+                    state_path,
+                    "-LauncherShortcutName",
+                    dry_run_name,
+                ],
+            )
+            self.assertEqual(real.returncode, 0, real.stderr)
+
+            restored = _read_shortcut(lnk)
+            self.assertEqual(restored["TargetPath"], fake_exe)
+            self.assertEqual(restored["Arguments"], "--autostart")
+            self.assertFalse(os.path.exists(state_path))
+            archives = glob.glob(os.path.join(tmp, "wiring-state.restored-*.json"))
+            self.assertEqual(len(archives), 1)
+
+            second = _ps_script(
+                UNINSTALL,
+                [
+                    "-StatePath",
+                    state_path,
+                    "-LauncherShortcutName",
+                    dry_run_name,
+                ],
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("nothing to restore", second.stdout.lower())
+
+    def test_run_value_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness_key = "HKCU:\\Software\\BlitzNoAdsTestHarness" + uuid.uuid4().hex
+            value_name = "BlitzNoAdsTest"
+            original_value = '"' + os.path.join(tmp, "Blitz.exe") + '" --autostart'
+            launcher_value = (
+                '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"'
+                ' -NoProfile -File "'
+                + os.path.join(SCRIPTS, "launch_noads.ps1")
+                + '"'
+            )
+            state_path = os.path.join(tmp, "wiring-state.json")
+            _write_state(
+                state_path,
+                [],
+                [{"name": value_name, "value": original_value}],
+            )
+
+            try:
+                setup_script = "\n".join(
+                    [
+                        "$key = %s" % _quote(harness_key),
+                        "New-Item -Path $key -Force | Out-Null",
+                        "New-ItemProperty -Path $key -Name %s -Value %s "
+                        "-PropertyType String -Force | Out-Null"
+                        % (_quote(value_name), _quote(launcher_value)),
+                    ]
+                )
+                setup = _ps(setup_script)
+                self.assertEqual(setup.returncode, 0, setup.stderr)
+
+                uninstall = _ps_script(
+                    UNINSTALL,
+                    [
+                        "-StatePath",
+                        state_path,
+                        "-RunKey",
+                        harness_key,
+                        "-LauncherShortcutName",
+                        self._unique_launcher_name(),
+                    ],
+                )
+                self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+
+                self.assertEqual(
+                    _read_registry_value(harness_key, value_name),
+                    original_value,
+                )
+                self.assertFalse(os.path.exists(state_path))
+                self.assertEqual(
+                    len(glob.glob(os.path.join(tmp, "wiring-state.restored-*.json"))),
+                    1,
+                )
+            finally:
+                cleanup = "Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue" % _quote(
+                    harness_key
+                )
+                _ps(cleanup)
+
+
+if __name__ == "__main__":
+    unittest.main()

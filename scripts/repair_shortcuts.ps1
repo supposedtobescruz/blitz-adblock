@@ -1,15 +1,23 @@
 # Silently checks the Blitz launchers and restores the launcher wiring when a
-# Blitz update rewrote them. Only touches the three known icons and the autostart
-# Run value; backups are appended to build\shortcut-backup.txt / autostart-backup.txt.
+# Blitz update rewrote them. Scans the same directories as retarget_shortcuts.ps1
+# and records first-seen originals in build\wiring-state.json.
 # Exit code is always 0 unless an unexpected error occurs.
 param(
-    [string]$Base = $PSScriptRoot
+    [string]$Base = $PSScriptRoot,
+    [string[]]$ShortcutDirs = @(),
+    [string]$StatePath = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-$buildDir = Join-Path $Base '..\build'
-New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+. (Join-Path $PSScriptRoot 'wiring_state.ps1')
+if (-not $ShortcutDirs) {
+    $ShortcutDirs = Get-WiringShortcutDirs
+}
+if ([string]::IsNullOrWhiteSpace($StatePath)) {
+    $StatePath = Get-WiringStatePath -Base $Base
+}
+
 $launcher = Join-Path $Base 'launch_noads.ps1'
 if (-not (Test-Path $launcher)) { exit 0 }
 
@@ -17,15 +25,17 @@ $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $launchArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
 
-$shortcutBackup = Join-Path $buildDir 'shortcut-backup.txt'
-$autostartBackup = Join-Path $buildDir 'autostart-backup.txt'
-
-function Repair-Shortcut([string]$Path) {
+function Repair-Shortcut([string]$Path, [string]$StateFile) {
     if (-not (Test-Path $Path)) { return }
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut($Path)
     if ($shortcut.TargetPath -like '*Blitz.exe' -and $shortcut.Arguments -notlike '*launch_noads.ps1*') {
-        "$Path`t$($shortcut.TargetPath)`t$($shortcut.Arguments)" | Add-Content -Path $shortcutBackup -Encoding UTF8
+        Save-WiringShortcut -StatePath $StateFile -Path $Path `
+            -TargetPath ([string]$shortcut.TargetPath) `
+            -Arguments ([string]$shortcut.Arguments) `
+            -WorkingDirectory ([string]$shortcut.WorkingDirectory) `
+            -IconLocation ([string]$shortcut.IconLocation) `
+            -Description ([string]$shortcut.Description)
         $shortcut.TargetPath = $powershell
         $shortcut.Arguments = $launchArgs
         $shortcut.WorkingDirectory = Split-Path $blitzExe -Parent
@@ -36,13 +46,12 @@ function Repair-Shortcut([string]$Path) {
     }
 }
 
-$userProfile = [Environment]::GetFolderPath('UserProfile')
-$candidates = @(
-    (Join-Path $env:USERPROFILE 'Desktop\Blitz.lnk'),
-    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Blitz.lnk'),
-    (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Blitz.lnk')
-)
-foreach ($c in $candidates) { Repair-Shortcut $c }
+foreach ($dir in $ShortcutDirs) {
+    if (-not (Test-Path $dir)) { continue }
+    Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        Repair-Shortcut -Path $_.FullName -StateFile $StatePath
+    }
+}
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $properties = Get-ItemProperty -Path $runKey
@@ -52,9 +61,9 @@ if ($properties) {
         $value = [string]$property.Value
         if ($value -notlike '*Blitz.exe*') { continue }
         if ($value -like '*launch_noads.ps1*') { continue }
-        "$($property.Name)`t$value" | Add-Content -Path $autostartBackup -Encoding UTF8
         $extra = ''
         if ($value -match '--autostart') { $extra = ' -BlitzArgs "--autostart"' }
+        Save-WiringRunValue -StatePath $StatePath -Name $property.Name -Value $value
         Set-ItemProperty -Path $runKey -Name $property.Name -Value ('"' + $powershell + '" ' + $launchArgs + $extra)
         Write-Host "repaired Run value: $($property.Name)"
     }

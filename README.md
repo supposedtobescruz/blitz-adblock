@@ -28,6 +28,8 @@ spikes.
 | `scripts/make_shortcut.ps1` | Creates the desktop launcher shortcut |
 | `scripts/retarget_shortcuts.ps1` | Routes existing Blitz icons and the autostart Run value through the launcher |
 | `scripts/repair_shortcuts.ps1` | Silently restores the launcher wiring if a Blitz update reset the icons |
+| `scripts/wiring_state.ps1` | Shared helpers for the `build\wiring-state.json` original-value state |
+| `scripts/uninstall.ps1` | Restores the original shortcut/Run wiring and optionally reverts the hosts block |
 | `scripts/clear_cache.ps1` | Moves Blitz Cache/Code Cache/Service Worker aside so cached ad creatives cannot render |
 | `scripts/verify.py` | Launches Blitz with the PAC, measures blocked ad requests and prints PASS/FAIL/INCONCLUSIVE |
 | `scripts/discover_domains.py` | Scans the Blitz cookie DB and netlog (read-only) for unlisted hosts and flags stale list entries for review |
@@ -104,8 +106,9 @@ spikes.
    This rewrites the desktop shortcut, Start Menu entry, taskbar pin and the
    `HKCU\...\Run` autostart value so they call `launch_noads.ps1` instead of
    `Blitz.exe`. Without it, launching from an untouched icon (or at login) starts
-   Blitz without the PAC, which is how ads come back after an update. Originals
-   are backed up under `build\`; `-DryRun` shows what would change.
+   Blitz without the PAC, which is how ads come back after an update. First-seen
+   originals are recorded in `build\wiring-state.json`; `-DryRun` shows what
+   would change without writing the state file.
 
    If Blitz is already running without the PAC, `launch_noads.ps1` restarts it
    once so the block applies. A running instance that uses an older PAC is
@@ -122,6 +125,36 @@ spikes.
    reports blocked vs. successful ad requests. A PASS needs at least 5 ad
    requests with every one blocked and a working Blitz CDN path; fewer ad
    requests print INCONCLUSIVE (exit code 3) instead of a false PASS.
+
+### Uninstall / restore the original wiring
+
+`retarget_shortcuts.ps1` and `repair_shortcuts.ps1` record the first original
+target of each shortcut and Run value in `build\wiring-state.json` before
+changing it. This JSON state replaces the old append-only
+`build\shortcut-backup.txt` / `build\autostart-backup.txt` files, which are no
+longer written and are ignored.
+
+```powershell
+# preview only
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1 -DryRun
+# restore
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
+```
+
+What it does:
+
+- restores only shortcuts and Run values that still point at
+  `launch_noads.ps1`; anything changed manually in the meantime is skipped with
+  a warning instead of being overwritten;
+- deletes the generated desktop `Blitz (no ads).lnk` when present;
+- leaves missing items and missing registry values alone with a note;
+- after a clean run, renames the state file to
+  `wiring-state.restored-<timestamp>.json` as an audit trail, so a second run
+  prints `nothing to restore` and exits 0;
+- the optional hosts block is **not** removed by default. If a managed block is
+  detected the script prints a note; pass `-RevertHosts` from an elevated shell
+  to remove it. A hosts revert failure (for example without elevation) only
+  prints a warning and does not abort the shortcut/registry restore.
 
 ### Optional: local proxy mode
 
