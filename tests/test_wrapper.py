@@ -73,20 +73,31 @@ def _csc(arguments, framework_dir, timeout=120):
     return result
 
 
-def _cleanup_with_retry(tempdir, timeout=15.0):
+def _cleanup_with_retry(tempdir, timeout=30.0):
     # The wrapper spawns the recorder fire-and-forget (Process.Start, no
     # wait), so the recorder can still be exiting — holding its exe image
     # locked — when a test finishes. Windows then refuses the unlink.
-    # Retry briefly instead of failing an otherwise-green test on cleanup.
+    # Remove the tree ourselves with real sleeps between attempts (a
+    # locked exe can surface as PermissionError, NotADirectoryError and
+    # friends depending on Python version), and never raise: temp litter
+    # is acceptable, a cleanup ERROR on a passed test is not.
+    path = tempdir.name
     deadline = time.monotonic() + timeout
     while True:
+        if not os.path.exists(path):
+            break
         try:
-            tempdir.cleanup()
-            return
-        except PermissionError:
+            shutil.rmtree(path, ignore_errors=False)
+            break
+        except OSError:
             if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.2)
+                shutil.rmtree(path, ignore_errors=True)
+                break
+            time.sleep(0.25)
+    try:
+        tempdir.cleanup()
+    except Exception:
+        pass
 
 
 def _wait_for_record(path, timeout=15.0):

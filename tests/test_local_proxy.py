@@ -138,7 +138,15 @@ class OriginServer:
             return
         if self.mode == "chunked-echo":
             data = b""
-            while b"0\r\n\r\n" not in data:
+            while True:
+                # Terminal chunk only counts in the body, after the header
+                # terminator: searching the whole stream for b"0\r\n\r\n"
+                # false-matches a Host header whose port ends in 0
+                # (e.g. "127.0.0.1:36220\r\n\r\n"), closing the exchange
+                # before the body arrives.
+                _head, sep, body = data.partition(b"\r\n\r\n")
+                if sep and b"\r\n0\r\n\r\n" in b"\r\n" + body:
+                    break
                 try:
                     chunk = conn.recv(4096)
                 except socket.timeout:
