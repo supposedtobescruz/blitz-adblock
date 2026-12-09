@@ -29,6 +29,7 @@ param(
     [switch]$NoSessionWatch,
     [switch]$UseLocalProxy,
     [switch]$NoDialog,
+    [switch]$SkipUpdateCheck,
     [int]$ProxyPort = 0
 )
 
@@ -46,6 +47,21 @@ function Show-FatalDialog([string]$Message) {
     }
     catch {
         $null = $_
+    }
+}
+
+function Show-ConfirmDialog([string]$Message, [string]$Title) {
+    if (-not $dialogEnabled) {
+        return $false
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $result = [System.Windows.Forms.MessageBox]::Show($Message, $Title, 'YesNo', 'Question')
+        return ($result -eq 'Yes')
+    }
+    catch {
+        $null = $_
+        return $false
     }
 }
 
@@ -197,6 +213,71 @@ function Close-BlitzMainProcess($Process) {
 . (Join-Path $Base 'python_resolve.ps1')
 
 $pythonPath = Get-BlitzPython -CacheDir $buildDir
+
+# --- BlitzNoAds update check (before the PAC sync) ---------------------------
+# The update applies Setup over the running app dir; this process continues
+# with the in-memory script and the next launch uses the new version.
+# That is acceptable - do not attempt a self-restart. An update failure
+# must never block the Blitz launch: any failure is logged and ignored.
+if ($pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled) {
+    try {
+        $appRoot = Split-Path $Base -Parent
+        $checkScript = Join-Path $Base 'check_update.py'
+        $output = & $pythonPath $checkScript --app-root $appRoot 2>&1
+        $code = $LASTEXITCODE
+        $lines = @($output | ForEach-Object { [string]$_ } |
+            Where-Object { $_.Trim() })
+        $lastLine = ''
+        if ($lines.Count -gt 0) { $lastLine = $lines[$lines.Count - 1] }
+        if ($code -eq 10) {
+            $parsed = $null
+            try {
+                $parsed = $lastLine | ConvertFrom-Json -ErrorAction Stop
+            }
+            catch {
+                $null = $_
+                Write-LauncherLog "WARNING: update check returned invalid JSON: $lastLine"
+            }
+            if ($parsed -and $parsed.asset_url -and $parsed.tag) {
+                $confirmMessage = "Blitz NoAds $($parsed.tag) is available (current $($parsed.current)). Download and install it now? Blitz will not be force-closed."
+                $confirm = Show-ConfirmDialog $confirmMessage 'Blitz NoAds update'
+                if ($confirm) {
+                    try {
+                        $updatesDir = Join-Path $buildDir 'updates'
+                        New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
+                        $assetName = $parsed.asset_name
+                        if (-not $assetName) { $assetName = 'BlitzNoAds-Setup.exe' }
+                        $dest = Join-Path $updatesDir $assetName
+                        Invoke-WebRequest -Uri $parsed.asset_url -OutFile $dest -TimeoutSec 120 -UseBasicParsing
+                        $proc = Start-Process $dest -Verb RunAs -ArgumentList '--silent' -Wait -PassThru
+                        Write-LauncherLog "update installer exit code: $($proc.ExitCode)"
+                    }
+                    catch {
+                        Write-LauncherLog "WARNING: update download/install failed: $($_.Exception.Message)"
+                    }
+                }
+                else {
+                    Write-LauncherLog "update declined ($($parsed.tag))"
+                }
+            }
+            elseif ($parsed) {
+                Write-LauncherLog "WARNING: update available but no download URL: $lastLine"
+            }
+        }
+        elseif ($code -eq 0) {
+            if ($lastLine) { Write-LauncherLog "update check: $lastLine" }
+        }
+        else {
+            Write-LauncherLog "WARNING: update check failed (exit $code): $lastLine"
+        }
+    }
+    catch {
+        Write-LauncherLog "WARNING: update check failed: $($_.Exception.Message)"
+    }
+}
+elseif (-not $dialogEnabled) {
+    Write-LauncherLog 'update check skipped (dialogs disabled)'
+}
 
 if (-not $UseLocalProxy) {
     # --- keep the PAC current before launch -------------------------------

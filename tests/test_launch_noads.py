@@ -287,5 +287,43 @@ class LauncherParserTests(unittest.TestCase):
         self.assertIn("Remove-Item -LiteralPath $proxyPortFile", source)
 
 
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
+class ShowConfirmDialogTests(unittest.TestCase):
+    def test_returns_false_when_dialogs_disabled(self):
+        source = _read_launcher()
+        function = extract_function(source, "Show-ConfirmDialog")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_snippet(
+                tmp,
+                [
+                    "$dialogEnabled = $false",
+                    function,
+                    "$r = Show-ConfirmDialog 'msg' 'title'",
+                    "Write-Output ('RESULT:' + $r)",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(_output_line(result.stdout, "RESULT:"), "False")
+
+
+class UpdateCheckStaticTests(unittest.TestCase):
+    """Static contract checks on the launcher text (no execution)."""
+
+    def test_skip_update_check_param_exists(self):
+        source = _read_launcher()
+        self.assertIn("[switch]$SkipUpdateCheck", source)
+
+    def test_update_check_guarded_by_dialog_and_python(self):
+        source = _read_launcher()
+        self.assertIn("$pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled", source)
+        self.assertIn("check_update.py", source)
+        self.assertIn("--app-root $appRoot", source)
+
+    def test_confirm_dialog_helper_exists(self):
+        source = _read_launcher()
+        self.assertIn("function Show-ConfirmDialog", source)
+        self.assertIn("Show-ConfirmDialog $confirmMessage", source)
+
+
 if __name__ == "__main__":
     unittest.main()
