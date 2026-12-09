@@ -60,6 +60,21 @@ INCONCLUSIVE = "INCONCLUSIVE"
 _DOMAINS_CACHE = None
 
 
+def _remove_netlog(path: str | None = None) -> None:
+    """Best-effort delete of the netlog; a missing file is fine."""
+    target = NETLOG if path is None else path
+    try:
+        os.remove(target)
+    except OSError:
+        pass
+
+
+def _cleanup_netlog(keep_log: bool) -> None:
+    """Retention policy: the netlog is removed unless --keep-log was given."""
+    if not keep_log:
+        _remove_netlog()
+
+
 def kill_blitz(timeout: int = 15) -> None:
     subprocess.run(["taskkill", "/F", "/T", "/IM", "Blitz.exe"], capture_output=True, timeout=timeout)
     for _ in range(20):
@@ -182,61 +197,60 @@ def main() -> int:
     args = ap.parse_args()
 
     os.makedirs(ROOT, exist_ok=True)
-    if not os.path.exists(EXE):
-        print(f"Blitz.exe not found: {EXE}", file=sys.stderr)
-        return 2
     try:
-        kill_blitz()
+        if not os.path.exists(EXE):
+            print(f"Blitz.exe not found: {EXE}", file=sys.stderr)
+            return 2
         try:
-            subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                 os.path.join(os.path.dirname(__file__), "clear_cache.ps1"), "-Force"],
-                capture_output=True, timeout=120)
+            kill_blitz()
+            try:
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     os.path.join(os.path.dirname(__file__), "clear_cache.ps1"), "-Force"],
+                    capture_output=True, timeout=120)
+            except Exception as exc:  # noqa: BLE001
+                print(f"cache clear failed (continuing): {exc}")
+            if os.path.exists(NETLOG):
+                os.remove(NETLOG)
+            launch(NETLOG)
+            print(f"launched Blitz, collecting netlog for {args.wait}s...")
+            time.sleep(args.wait)
+        finally:
+            kill_blitz()
+
+        try:
+            result = analyze(NETLOG)
         except Exception as exc:  # noqa: BLE001
-            print(f"cache clear failed (continuing): {exc}")
-        if os.path.exists(NETLOG):
-            os.remove(NETLOG)
-        launch(NETLOG)
-        print(f"launched Blitz, collecting netlog for {args.wait}s...")
-        time.sleep(args.wait)
+            # Analysis failed but the user still needs a working, blocked Blitz.
+            print(f"netlog analysis failed: {exc}", file=sys.stderr)
+            try:
+                launch(None)
+            except Exception as launch_exc:  # noqa: BLE001
+                print(f"relaunch failed: {launch_exc}", file=sys.stderr)
+            return 2
+
+        print(f"ad requests seen:      {result['ad_total']}")
+        print(f"ad requests blocked:   {result['ad_failed']}")
+        print(f"ad requests succeeded: {result['ad_success']}")
+        print(f"blitz CDN/app requests: {result['blitz_requests']}")
+        print(f"known tracker requests: {result['tracker_success']}")
+
+        outcome = classify_result(result)
+        if outcome == INCONCLUSIVE:
+            print(
+                "result: INCONCLUSIVE (only %d ad requests, need at least %d)"
+                % (result["ad_total"], MIN_AD)
+            )
+        else:
+            print("result:", outcome)
+
+        # Leave a working, blocked Blitz running for the user.
+        launch(None)
+        return {PASS: 0, FAIL: 1, INCONCLUSIVE: 3}[outcome]
     finally:
-        kill_blitz()
-
-    try:
-        result = analyze(NETLOG)
-    except Exception as exc:  # noqa: BLE001
-        # Analysis failed but the user still needs a working, blocked Blitz.
-        print(f"netlog analysis failed: {exc}", file=sys.stderr)
-        try:
-            launch(None)
-        except Exception as launch_exc:  # noqa: BLE001
-            print(f"relaunch failed: {launch_exc}", file=sys.stderr)
-        return 2
-
-    print(f"ad requests seen:      {result['ad_total']}")
-    print(f"ad requests blocked:   {result['ad_failed']}")
-    print(f"ad requests succeeded: {result['ad_success']}")
-    print(f"blitz CDN/app requests: {result['blitz_requests']}")
-    print(f"known tracker requests: {result['tracker_success']}")
-
-    outcome = classify_result(result)
-    if outcome == INCONCLUSIVE:
-        print(
-            "result: INCONCLUSIVE (only %d ad requests, need at least %d)"
-            % (result["ad_total"], MIN_AD)
-        )
-    else:
-        print("result:", outcome)
-
-    if not args.keep_log:
-        try:
-            os.remove(NETLOG)
-        except OSError:
-            pass
-
-    # Leave a working, blocked Blitz running for the user.
-    launch(None)
-    return {PASS: 0, FAIL: 1, INCONCLUSIVE: 3}[outcome]
+        # The netlog holds full request URLs: delete it on every exit path
+        # unless the caller explicitly asked to keep it.
+        _cleanup_netlog(args.keep_log)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ $p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction Silen
 if (-not $p) { Write-Output 'NONE'; exit 0 }
 Write-Output ('PID: ' + $p.ProcessId)
 Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
-Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
+Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
 """
 
 

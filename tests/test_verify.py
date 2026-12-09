@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -162,6 +163,37 @@ class AnalyzeTests(unittest.TestCase):
 
     def test_domains_cache_is_loaded_once(self):
         self.assertIs(verify.load_blocked_domains(), verify.load_blocked_domains())
+
+
+class NetlogRetentionTests(unittest.TestCase):
+    """The netlog holds full URLs and is deleted unless --keep-log is set."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.path = os.path.join(self.tmp, "verify-netlog.json")
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_remove_netlog_deletes_existing(self):
+        verify._remove_netlog(self.path)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_remove_netlog_missing_file_is_noop(self):
+        verify._remove_netlog(os.path.join(self.tmp, "does-not-exist.json"))
+
+    def test_cleanup_keeps_log_when_requested(self):
+        with mock.patch.object(verify, "NETLOG", self.path):
+            verify._cleanup_netlog(True)
+        self.assertTrue(os.path.exists(self.path))
+
+    def test_cleanup_removes_log_by_default(self):
+        with mock.patch.object(verify, "NETLOG", self.path):
+            verify._cleanup_netlog(False)
+        self.assertFalse(os.path.exists(self.path))
 
 
 if __name__ == "__main__":

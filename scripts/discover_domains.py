@@ -29,6 +29,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -78,6 +79,12 @@ BUILTIN_ALLOWLIST = (
 COPY_ATTEMPTS = 2
 COPY_RETRY_DELAY = 0.5
 
+# Prefix for the throwaway cookie-snapshot directory. Stale copies from a
+# crashed run are swept on the next start.
+TEMP_PREFIX = "blitz-cookies-"
+STALE_TEMP_SECONDS = 24 * 60 * 60
+SWEEP_LIMIT = 100
+
 _NETLOG_URL_RE = re.compile(r'"url":"([^"]+)"')
 _NETLOG_SOURCE_RE = re.compile(
     r'"source":\{"id":(\d+),"start_time":"[^"]+","type":1\}'
@@ -87,6 +94,45 @@ _UPSTREAM_RE = re.compile(r"^\|\|([a-z0-9._-]+)\^")
 
 class DiscoveryError(Exception):
     """A required input could not be read; main() exits with status 2."""
+
+
+def sweep_stale_temp_dirs(
+    base_dir: str | None = None,
+    prefix: str = TEMP_PREFIX,
+    max_age_seconds: int = STALE_TEMP_SECONDS,
+    limit: int = SWEEP_LIMIT,
+    now: float | None = None,
+) -> int:
+    """Delete stale snapshot dirs left behind by an earlier crashed run.
+
+    Only directories directly under ``base_dir`` (default: the system temp
+    dir) whose name starts with ``prefix`` and whose mtime is older than
+    ``max_age_seconds`` are removed. The scan is bounded to ``limit`` entries
+    and every error is ignored: cleanup must never break discovery.
+    """
+    base = tempfile.gettempdir() if base_dir is None else base_dir
+    current = time.time() if now is None else now
+    try:
+        with os.scandir(base) as it:
+            entries = list(it)
+    except OSError:
+        return 0
+
+    removed = 0
+    for entry in entries[:limit]:
+        try:
+            if not entry.name.startswith(prefix):
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            if current - entry.stat(follow_symlinks=False).st_mtime < max_age_seconds:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+            if not os.path.exists(entry.path):
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def normalize_host(host: str) -> str:
@@ -504,13 +550,16 @@ def main(argv=None) -> int:
     )
     args = ap.parse_args(argv)
 
+    # A crashed run may have left its cookie snapshot behind; drop stale ones.
+    sweep_stale_temp_dirs()
+
     try:
         cookies_path = args.cookies or default_cookies_path()
         domains = load_domain_set(args.domains)
         allowlist = load_allowlist(args.allowlist)
         upstream, upstream_loaded = _resolve_upstream(args)
 
-        with tempfile.TemporaryDirectory(prefix="blitz-discover-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as tmp:
             db_copy = os.path.join(tmp, "Cookies")
             copy_cookies_db(cookies_path, db_copy)
             cookie_counts = collect_cookie_hosts(db_copy)

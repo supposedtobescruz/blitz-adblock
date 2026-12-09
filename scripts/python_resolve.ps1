@@ -6,8 +6,12 @@
 # decides whether a missing interpreter is fatal.
 #
 # Resolution order:
-#   1. build\python-path.txt, but only when the file exists and the
-#      interpreter still answers ``-c "import sys; print(sys.executable)"``.
+#   1. the first line of build\python-path.txt, but only when it is a real
+#      interpreter: leaf name python.exe or py.exe, not under WindowsApps, the
+#      file exists, and it still answers
+#      ``-c "import sys; print(sys.executable)"``. The cache file is executed on
+#      every launch, so anything that fails a check is ignored and a PATH
+#      candidate is resolved instead.
 #   2. each candidate in order: ``py -3`` first, then ``python``. Every PATH
 #      match for a candidate is probed (at most 10 per candidate) because the
 #      first match can be a broken wrapper while a real interpreter follows.
@@ -23,6 +27,14 @@ function Test-BlitzPythonPath([string]$Path) {
     if ($trimmed -match 'WindowsApps') { return $false }
     if (-not (Test-Path -LiteralPath $trimmed -PathType Leaf)) { return $false }
     return $true
+}
+
+function Test-BlitzPythonCacheEntry([string]$Path) {
+    # A cached path is executed on every launch: only the real interpreter
+    # binaries are acceptable, never a wrapper or an arbitrary executable.
+    if (-not (Test-BlitzPythonPath $Path)) { return $false }
+    $leaf = [IO.Path]::GetFileName($Path.Trim())
+    return ($leaf -eq 'python.exe' -or $leaf -eq 'py.exe')
 }
 
 function Get-BlitzPythonProbe([string]$Exe, [switch]$UsePyLauncher) {
@@ -61,8 +73,9 @@ function Get-BlitzPython {
         $cacheFile = Join-Path $CacheDir 'python-path.txt'
         if (Test-Path -LiteralPath $cacheFile) {
             $cached = ((Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8) -as [string])
-            if ($cached) { $cached = $cached.Trim() }
-            if (Test-BlitzPythonPath $cached) {
+            # Only the first line is meaningful; trailing lines are ignored.
+            if ($cached) { $cached = ($cached -split "`r?`n")[0].Trim() }
+            if (Test-BlitzPythonCacheEntry $cached) {
                 try {
                     $exe = Get-BlitzPythonProbe $cached
                     if ($exe -and (Test-BlitzPythonPath $exe)) { return $exe }

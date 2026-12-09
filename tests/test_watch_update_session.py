@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import watch_update  # noqa: E402
+import diagnose  # noqa: E402
 
 GRACE = 600
 
@@ -257,10 +258,41 @@ class ProcessAgeTests(unittest.TestCase):
         )
 
 
+class PacFlagFixtureTests(unittest.TestCase):
+    """The shared PAC flag check needs a real value, not just the substring."""
+
+    def test_bare_switch_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-pac-url --disable-quic", "proxy-pac-url"
+            )
+        )
+
+    def test_empty_quoted_value_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                '--proxy-pac-url="" --disable-quic', "proxy-pac-url"
+            )
+        )
+
+    def test_data_url_is_true(self):
+        self.assertTrue(
+            diagnose.command_line_has_proxy_switch_value(
+                '--proxy-pac-url="data:application/x-ns-proxy-autoconfig,abc"',
+                "proxy-pac-url",
+            )
+        )
+
+
 class CimSnippetTests(unittest.TestCase):
     def test_created_stamp_is_invariant_iso(self):
         self.assertIn("InvariantCulture", watch_update.PS_MAIN_PROCESS)
         self.assertIn("yyyy-MM-ddTHH:mm:ss", watch_update.PS_MAIN_PROCESS)
+
+    def test_pac_flag_requires_a_value(self):
+        self.assertIn(
+            r'--proxy-pac-url=(?:"[^"]+"|[^\s"]+)', watch_update.PS_MAIN_PROCESS
+        )
 
 
 if __name__ == "__main__":

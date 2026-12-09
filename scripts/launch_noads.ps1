@@ -132,6 +132,27 @@ function Test-CommandLineHasProxySwitch([string]$CommandLine, [string]$SwitchNam
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 
+function Test-PacUrl([string]$Url) {
+    # The PAC URL is interpolated verbatim into a Start-Process argument string,
+    # so it must not be able to break out of its quotes: no CR/LF, no '"', no
+    # whitespace or control characters. Only the URL shapes the generator emits
+    # are accepted, and the size is bounded.
+    if ([string]::IsNullOrEmpty($Url)) { return $false }
+    if ($Url.Length -ge 30000) { return $false }
+    if ($Url -match '[\r\n"]') { return $false }
+    if ($Url -match '\s') { return $false }
+    if ($Url -match '[\x00-\x1f\x7f]') { return $false }
+    foreach ($prefix in @(
+            'data:application/x-ns-proxy-autoconfig,',
+            'http://127.0.0.1',
+            'https://')) {
+        if ($Url.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-PythonMissingMessage {
     $message = 'Python 3 not found. Install Python 3.9+ from ' +
         'https://www.python.org/downloads/ (the ''py'' launcher or a real ' +
@@ -209,6 +230,10 @@ if (-not $UseLocalProxy) {
     }
 
     $pacUrl = (Get-Content $pacUrlFile -Raw).Trim()
+    if (-not (Test-PacUrl $pacUrl)) {
+        Write-FatalError ("PAC URL invalid: $pacUrlFile (no line breaks, quotes or " +
+            'whitespace allowed; regenerate with make_pac.py)')
+    }
     $pacWritten = (Get-Item $pacUrlFile).LastWriteTime
 
     # --- make sure the running instance actually uses the PAC -------------

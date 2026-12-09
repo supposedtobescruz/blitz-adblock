@@ -15,11 +15,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAUNCHER = os.path.join(ROOT, "scripts", "launch_noads.ps1")
+PYTHON_RESOLVE = os.path.join(ROOT, "scripts", "python_resolve.ps1")
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
@@ -159,6 +161,99 @@ class ProxySwitchDetectionTests(unittest.TestCase):
                         _output_line(result.stdout, "RESULT:"),
                         "True" if expected else "False",
                     )
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
+class PacUrlValidationTests(unittest.TestCase):
+    CASES = [
+        ("data:application/x-ns-proxy-autoconfig,abc", True),
+        ('data:application/x-ns-proxy-autoconfig,abc" --evil', False),
+        ("data:application/x-ns-proxy-autoconfig,abc\n--evil", False),
+        ("data:application/x-ns-proxy-autoconfig,abc\r--evil", False),
+        ("data:application/x-ns-proxy-autoconfig,abc def", False),
+        ("data:application/x-ns-proxy-autoconfig,abc\tdef", False),
+        ("", False),
+        ("data:application/x-ns-proxy-autoconfig," + "a" * 30000, False),
+        ("http://127.0.0.1:1234/proxy.pac", True),
+        ("https://example.com/proxy.pac", True),
+        ("http://example.com/proxy.pac", False),
+        ("ftp://example.com/proxy.pac", False),
+        ("--proxy-pac-url=data:...", False),
+    ]
+
+    def test_fixture_urls(self):
+        source = _read_launcher()
+        function = extract_function(source, "Test-PacUrl")
+        with tempfile.TemporaryDirectory() as tmp:
+            for url, expected in self.CASES:
+                with self.subTest(url=url[:60]):
+                    result = _run_snippet(
+                        tmp,
+                        [
+                            function,
+                            "$r = Test-PacUrl " + _ps_quote(url),
+                            "Write-Output ('RESULT:' + $r)",
+                        ],
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        _output_line(result.stdout, "RESULT:"),
+                        "True" if expected else "False",
+                    )
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
+@unittest.skipUnless(
+    os.path.basename(sys.executable).lower() == "python.exe",
+    "a real python.exe is needed for the cache-acceptance test",
+)
+class PythonResolveCacheTests(unittest.TestCase):
+    """A cached interpreter path is trusted only after validation."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.cache = os.path.join(self.tmp, "cache")
+        os.makedirs(self.cache)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _seed(self, content: str) -> None:
+        with open(os.path.join(self.cache, "python-path.txt"), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    def _resolve(self, content: str) -> str:
+        self._seed(content)
+        result = _run_snippet(
+            self.tmp,
+            [
+                ". " + _ps_quote(PYTHON_RESOLVE),
+                "$r = Get-BlitzPython -CacheDir " + _ps_quote(self.cache),
+                "Write-Output ('RESULT:' + $r)",
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return _output_line(result.stdout, "RESULT:")
+
+    def test_wrong_name_cache_is_rejected_and_path_used(self):
+        # powershell.exe exists but is not a Python interpreter.
+        resolved = self._resolve(POWERSHELL)
+        self.assertTrue(resolved, "resolver found no real Python on PATH")
+        self.assertNotIn("powershell", resolved.lower())
+        self.assertEqual(os.path.basename(resolved).lower(), "python.exe")
+
+    def test_correct_python_cache_is_accepted(self):
+        resolved = self._resolve(sys.executable)
+        self.assertEqual(
+            os.path.normcase(resolved), os.path.normcase(sys.executable)
+        )
+
+    def test_only_first_line_of_a_multiline_cache_is_used(self):
+        resolved = self._resolve(sys.executable + "\n" + POWERSHELL)
+        self.assertEqual(
+            os.path.normcase(resolved), os.path.normcase(sys.executable)
+        )
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")

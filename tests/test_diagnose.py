@@ -98,6 +98,68 @@ class ParseMainProcessTests(unittest.TestCase):
         self.assertIsNone(diagnose.parse_main_process(POWERSHELL_FAILURE))
 
 
+class ProxySwitchValueTests(unittest.TestCase):
+    """The PAC/proxy flags count only with a real, non-empty value."""
+
+    def test_bare_switch_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-pac-url --disable-quic", "proxy-pac-url"
+            )
+        )
+
+    def test_empty_value_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-pac-url= --disable-quic", "proxy-pac-url"
+            )
+        )
+
+    def test_empty_quoted_value_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                '--proxy-pac-url="" --disable-quic', "proxy-pac-url"
+            )
+        )
+
+    def test_data_url_is_true(self):
+        self.assertTrue(
+            diagnose.command_line_has_proxy_switch_value(
+                '--proxy-pac-url="data:application/x-ns-proxy-autoconfig,abc"',
+                "proxy-pac-url",
+            )
+        )
+
+    def test_unquoted_data_url_is_true(self):
+        self.assertTrue(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-pac-url=data:application/x-ns-proxy-autoconfig,abc",
+                "proxy-pac-url",
+            )
+        )
+
+    def test_proxy_server_loopback_is_true(self):
+        self.assertTrue(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-server=127.0.0.1:1234 --disable-quic", "proxy-server"
+            )
+        )
+
+    def test_longer_switch_suffix_is_false(self):
+        self.assertFalse(
+            diagnose.command_line_has_proxy_switch_value(
+                "--proxy-pac-url-old=data:abc", "proxy-pac-url"
+            )
+        )
+
+    def test_flag_is_case_insensitive(self):
+        self.assertTrue(
+            diagnose.command_line_has_proxy_switch_value(
+                '--PROXY-PAC-URL="data:abc"', "proxy-pac-url"
+            )
+        )
+
+
 class CollectRunningTests(unittest.TestCase):
     def test_with_pac_text(self):
         out = "\n".join(diagnose.collect_running(RUNNING_WITH_PAC))
@@ -305,6 +367,10 @@ class CimSnippetTests(unittest.TestCase):
     def test_created_stamp_is_invariant_iso(self):
         self.assertIn("InvariantCulture", diagnose.PS_QUERY)
         self.assertIn("yyyy-MM-ddTHH:mm:ss", diagnose.PS_QUERY)
+
+    def test_proxy_flags_require_a_value(self):
+        self.assertIn(r'--proxy-pac-url=(?:"[^"]+"|[^\s"]+)', diagnose.PS_QUERY)
+        self.assertIn(r'--proxy-server=(?:"[^"]+"|[^\s"]+)', diagnose.PS_QUERY)
 
 
 if __name__ == "__main__":

@@ -64,9 +64,22 @@ $p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction Silen
 if (-not $p) { Write-Output 'NONE'; exit 0 }
 Write-Output ('PID: ' + $p.ProcessId)
 Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
-Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
-Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server'))
+Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
+Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server=(?:"[^"]+"|[^\s"]+)'))
 """
+
+
+def command_line_has_proxy_switch_value(command_line: str, switch: str) -> bool:
+    """True only for ``--name=<non-empty value>`` (quoted or bare).
+
+    Mirrors the check baked into ``PS_QUERY``/``PS_MAIN_PROCESS``: a bare
+    switch, an empty value, ``--name=""`` or a longer ``--name-suffix`` switch
+    must not be mistaken for a usable proxy option. Case-insensitive.
+    """
+    if not command_line or not switch:
+        return False
+    pattern = r"--" + re.escape(switch) + r'=(?:"[^"]+"|[^\s"]+)'
+    return re.search(pattern, command_line, re.IGNORECASE) is not None
 
 
 def _short_error(exc: BaseException) -> str:
