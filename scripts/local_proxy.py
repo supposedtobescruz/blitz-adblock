@@ -322,10 +322,15 @@ def pid_alive(pid: int) -> bool:
 
 
 def blitz_alive() -> bool:
-    rows = _csv_rows(
-        _run_tasklist(["/FI", "IMAGENAME eq Blitz.exe", "/FO", "CSV", "/NH"])
-    )
-    return any(row[0].strip().lower() == "blitz.exe" for row in rows)
+    # The IFEO wrapper runs the real exe as BlitzReal.exe, so the watcher must
+    # accept both names or it kills the proxy while Blitz is still running.
+    for name in ("Blitz.exe", "BlitzReal.exe"):
+        rows = _csv_rows(
+            _run_tasklist(["/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"])
+        )
+        if any(row[0].strip().lower() == name.lower() for row in rows):
+            return True
+    return False
 
 
 def make_alive_check(args) -> callable:

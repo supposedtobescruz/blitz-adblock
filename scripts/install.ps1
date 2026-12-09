@@ -11,6 +11,8 @@
 #   * create the "Blitz (no ads)" desktop shortcut (unless skipped)
 #   * create a Start Menu BlitzNoAds folder with launch/uninstall/diagnose links
 #   * register an uninstall entry under HKCU so Windows Settings can remove it
+#   * register the IFEO debugger wrapper for Blitz.exe in both registry views so
+#     every launch gets the PAC (unless -SkipIfeo; skipped without elevation)
 #
 # Individual steps are best effort: a failure is logged and the remaining steps
 # still run. Only a broken payload root is fatal.
@@ -26,7 +28,10 @@ param(
     [switch]$SkipShortcuts,
     [switch]$SkipDesktopShortcut,
     [switch]$SkipStartMenuShortcuts,
-    [switch]$SkipAutostart
+    [switch]$SkipAutostart,
+    [switch]$SkipIfeo,
+    [string]$IfeoRootPath = '',
+    [string]$BlitzInstallDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -258,6 +263,111 @@ if (-not $SkipUninstallRegister) {
 }
 else {
     Write-InstallLog 'uninstall registration skipped (-SkipUninstallRegister)'
+}
+
+# --- IFEO debugger registration ---------------------------------------------
+# The wrapper is the Image File Execution Options Debugger for Blitz.exe, so
+# every launch path (shortcut, autostart, updater relaunch) is intercepted
+# before the real process starts. It lives under the app root, not the Blitz
+# install directory, because the NSIS updater replaces that directory wholesale.
+$blitzDir = if ([string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
+    Join-Path $env:LOCALAPPDATA 'Programs\Blitz'
+}
+else {
+    $BlitzInstallDir
+}
+$wrapperDir = Join-Path $appRoot 'wrapper'
+$wrapperExe = Join-Path $wrapperDir 'BlitzNoAdsWrapper.exe'
+$ifeoRegistered = 0
+$ifeoSkipped = 0
+
+if ($SkipIfeo) {
+    Write-InstallLog 'IFEO registration skipped (-SkipIfeo)'
+}
+elseif (-not (Test-Path -LiteralPath $wrapperExe)) {
+    Write-InstallLog "WARNING: IFEO registration skipped: wrapper missing at $wrapperExe"
+}
+else {
+    if ([string]::IsNullOrWhiteSpace($IfeoRootPath)) {
+        $ifeoRoots = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options',
+            'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+        )
+        $isAdmin = $false
+        try {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+            $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        }
+        catch {
+            $isAdmin = $false
+        }
+    }
+    else {
+        # Test override: one caller-supplied parent key (e.g. HKCU) instead of
+        # the two machine-wide views, so the real Blitz registrations are never
+        # touched and elevation is not needed.
+        $ifeoRoots = @($IfeoRootPath)
+        $isAdmin = $true
+    }
+
+    try {
+        New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
+        $wrapperConfig = [ordered]@{
+            TargetExeName = 'Blitz.exe'
+            RealExeName   = 'BlitzReal.exe'
+            InstallDir    = $blitzDir
+            PacUrlFile    = (Join-Path $BuildDir 'blitz-pac-url.txt')
+            ProxyPortFile = (Join-Path $BuildDir 'proxy-port.txt')
+        }
+        $configPath = Join-Path $wrapperDir 'wrapper.config.json'
+        [System.IO.File]::WriteAllText(
+            $configPath,
+            ($wrapperConfig | ConvertTo-Json -Compress),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Write-InstallLog "IFEO wrapper config: $configPath"
+        Write-InstallLog 'hardlink: BlitzReal.exe is refreshed by the wrapper at first launch'
+    }
+    catch {
+        Write-InstallLog "WARNING: IFEO wrapper config failed: $($_.Exception.Message)"
+    }
+
+    foreach ($root in $ifeoRoots) {
+        $keyPath = Join-Path $root 'Blitz.exe'
+        if (-not $isAdmin) {
+            Write-InstallLog "WARNING: IFEO not registered (not elevated): $keyPath"
+            $ifeoSkipped++
+            continue
+        }
+
+        $existing = $null
+        try {
+            $existing = [string](Get-ItemProperty -LiteralPath $keyPath -Name Debugger -ErrorAction Stop).Debugger
+        }
+        catch {
+            $existing = $null
+        }
+        # A Debugger value owned by another tool is never overwritten: it could
+        # be a debugger the user needs, and silently replacing it would break it.
+        if (-not [string]::IsNullOrEmpty($existing) -and $existing -notlike '*BlitzNoAds*') {
+            Write-InstallLog "WARNING: IFEO Debugger belongs to another tool; left alone: $keyPath ($existing)"
+            $ifeoSkipped++
+            continue
+        }
+
+        try {
+            New-Item -Path $keyPath -Force | Out-Null
+            Set-ItemProperty -LiteralPath $keyPath -Name Debugger -Value ('"' + $wrapperExe + '"')
+            Write-InstallLog "IFEO registered: $keyPath -> $wrapperExe"
+            $ifeoRegistered++
+        }
+        catch {
+            Write-InstallLog "WARNING: IFEO registration failed: $keyPath - $($_.Exception.Message)"
+            $ifeoSkipped++
+        }
+    }
+
+    Write-InstallLog "IFEO summary: $ifeoRegistered registered, $ifeoSkipped skipped"
 }
 
 # --- summary -----------------------------------------------------------------

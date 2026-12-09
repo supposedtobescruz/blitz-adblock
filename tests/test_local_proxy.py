@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -964,6 +965,15 @@ class WatchLifecycleTests(unittest.TestCase):
             )
         finally:
             proxy.stop()
+
+
+class BlitzAliveTests(unittest.TestCase):
+    def test_blitzreal_counts_as_alive(self):
+        rows = {"Blitz.exe": "", "BlitzReal.exe": '"BlitzReal.exe","4242","Console","1","100 K"\r\n'}
+        with mock.patch.object(
+            local_proxy, "_run_tasklist", side_effect=lambda args: rows[args[1].split(" eq ")[1]]
+        ):
+            self.assertTrue(local_proxy.blitz_alive())
 
 
 if __name__ == "__main__":

@@ -372,6 +372,10 @@ class CimSnippetTests(unittest.TestCase):
         self.assertIn(r'--proxy-pac-url=(?:"[^"]+"|[^\s"]+)', diagnose.PS_QUERY)
         self.assertIn(r'--proxy-server=(?:"[^"]+"|[^\s"]+)', diagnose.PS_QUERY)
 
+    def test_process_query_accepts_both_exe_names(self):
+        # The IFEO wrapper launches the real exe as BlitzReal.exe.
+        self.assertIn("Name='Blitz.exe' OR Name='BlitzReal.exe'", diagnose.PS_QUERY)
+
 
 if __name__ == "__main__":
     unittest.main()

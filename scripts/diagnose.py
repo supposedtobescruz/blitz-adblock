@@ -56,8 +56,9 @@ TAIL_LINES = 5
 
 # Runs in one hidden powershell. Prints a small key/value block so the parser
 # below stays format-tolerant and unit-testable without a real Blitz.
+# The IFEO wrapper launches the real exe as BlitzReal.exe; both names are Blitz.
 PS_QUERY = r"""
-$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
     Sort-Object CreationDate |
     Select-Object -First 1

@@ -165,7 +165,9 @@ function Get-PythonMissingMessage {
 }
 
 function Get-BlitzMainProcess {
-    Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+    # The IFEO wrapper launches the real exe as BlitzReal.exe, so both names are
+    # the app. Direct launches without the wrapper still use Blitz.exe.
+    Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
         Sort-Object CreationDate |
         Select-Object -First 1
@@ -175,7 +177,7 @@ function Close-BlitzMainProcess($Process) {
     if (-not $Process) { return }
     & taskkill /F /T /PID $Process.ProcessId 2>$null | Out-Null
     for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Process Blitz -ErrorAction SilentlyContinue)) { break }
+        if (-not (Get-Process -Name Blitz, BlitzReal -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
     }
     try {
@@ -379,6 +381,15 @@ if ($UseLocalProxy) {
 
     $arguments = '--proxy-server=127.0.0.1:' + $listenPort + ' --disable-quic'
     if ($BlitzArgs) { $arguments += ' ' + $BlitzArgs }
+    # The IFEO wrapper reads this file in proxy mode; Blitz still receives the
+    # proxy switch directly here for launches that do not go through the wrapper.
+    $proxyPortFile = Join-Path $buildDir 'proxy-port.txt'
+    try {
+        Set-Content -LiteralPath $proxyPortFile -Value ([string]$listenPort) -Encoding ASCII
+    }
+    catch {
+        Write-LauncherLog "WARNING: could not write proxy port file: $($_.Exception.Message)"
+    }
     Start-Process -FilePath $Exe -ArgumentList $arguments
     Write-LauncherLog "launched Blitz with local proxy on 127.0.0.1:$listenPort"
     # No watch_update.py here: its update relaunch path rebuilds and applies a
@@ -395,6 +406,13 @@ if (Test-Path $appLog) {
 
 $arguments = '--proxy-pac-url="' + $pacUrl + '" --disable-quic'
 if ($BlitzArgs) { $arguments += ' ' + $BlitzArgs }
+
+# PAC mode: a leftover proxy-port.txt would make the IFEO wrapper inject
+# --proxy-server instead of the PAC, so remove it before launching.
+$proxyPortFile = Join-Path $buildDir 'proxy-port.txt'
+if (Test-Path -LiteralPath $proxyPortFile) {
+    Remove-Item -LiteralPath $proxyPortFile -Force -ErrorAction SilentlyContinue
+}
 
 Start-Process -FilePath $Exe -ArgumentList $arguments
 Write-LauncherLog 'launched Blitz with PAC'

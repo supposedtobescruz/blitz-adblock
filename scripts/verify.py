@@ -75,18 +75,34 @@ def _cleanup_netlog(keep_log: bool) -> None:
         _remove_netlog()
 
 
+BLITZ_IMAGE_NAMES = ("Blitz.exe", "BlitzReal.exe")
+
+
 def kill_blitz(timeout: int = 15) -> None:
-    subprocess.run(["taskkill", "/F", "/T", "/IM", "Blitz.exe"], capture_output=True, timeout=timeout)
-    for _ in range(20):
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Blitz.exe", "/FO", "CSV", "/NH"],
+    # The IFEO wrapper runs the real exe as BlitzReal.exe, so both names are the
+    # app; killing only one leaves a second instance behind (single-instance
+    # lock and the relaunch races that follow).
+    for name in BLITZ_IMAGE_NAMES:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", name],
             capture_output=True,
-            text=True,
-            timeout=10,
-        ).stdout
-        if "Blitz.exe" not in out:
+            timeout=timeout,
+        )
+    for _ in range(20):
+        running = [name for name in BLITZ_IMAGE_NAMES if _image_running(name)]
+        if not running:
             return
         time.sleep(0.5)
+
+
+def _image_running(name: str) -> bool:
+    out = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout
+    return name.lower() in out.lower()
 
 
 def load_blocked_domains() -> frozenset:

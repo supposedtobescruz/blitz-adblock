@@ -79,8 +79,9 @@ NO_UPDATE = ("is not available", "not available (latest version")
 UPDATE_FOUND = ("found version", "downloading update", "update downloaded", "update available", "new version")
 
 # One CIM query, same output shape as diagnose.PS_QUERY so the parser is shared.
+# The IFEO wrapper launches the real exe as BlitzReal.exe; both names are Blitz.
 PS_MAIN_PROCESS = r"""
-$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
     Sort-Object CreationDate |
     Select-Object -First 1
@@ -152,27 +153,37 @@ def installed_version(asar_path: str | None = None) -> str | None:
         return None
 
 
+BLITZ_IMAGE_NAMES = ("Blitz.exe", "BlitzReal.exe")
+
+
 def blitz_pids() -> list[int]:
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Blitz.exe", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
     pids = []
-    for line in out.splitlines():
-        match = re.match(r'"Blitz\.exe","(\d+)"', line.strip(), re.IGNORECASE)
-        if match:
-            pids.append(int(match.group(1)))
+    for name in BLITZ_IMAGE_NAMES:
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        pattern = re.compile(r'"?%s"?,"(\d+)"' % re.escape(name), re.IGNORECASE)
+        for line in out.splitlines():
+            match = pattern.match(line.strip())
+            if match:
+                pids.append(int(match.group(1)))
     return pids
 
 
 def stop_blitz() -> None:
     log("stopping Blitz processes before restart")
-    subprocess.run(["taskkill", "/F", "/T", "/IM", "Blitz.exe"], capture_output=True, timeout=60)
+    for name in BLITZ_IMAGE_NAMES:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", name],
+            capture_output=True,
+            timeout=60,
+        )
     for _ in range(20):
         if not blitz_pids():
             return

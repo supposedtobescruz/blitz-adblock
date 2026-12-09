@@ -107,6 +107,34 @@ def _remove_key(key):
     _ps("Remove-Item -LiteralPath %s -Recurse -Force -ErrorAction SilentlyContinue" % _ps_quote(key))
 
 
+def _make_payload_app(tmp):
+    """Minimal app payload layout (scripts/data/domains/wrapper) for install tests."""
+    app = os.path.join(tmp, "app")
+    shutil.copytree(SCRIPTS, os.path.join(app, "scripts"))
+    data_dir = os.path.join(app, "data")
+    os.makedirs(data_dir)
+    shutil.copy2(
+        os.path.join(ROOT, "data", "public_suffix_list.dat"),
+        os.path.join(data_dir, "public_suffix_list.dat"),
+    )
+    shutil.copy2(os.path.join(ROOT, "domains.txt"), os.path.join(app, "domains.txt"))
+    wrapper_dir = os.path.join(app, "wrapper")
+    os.makedirs(wrapper_dir)
+    with open(os.path.join(wrapper_dir, "BlitzNoAdsWrapper.exe"), "wb") as fh:
+        fh.write(b"stub wrapper")
+    return app
+
+
+def _debugger_value(key_path):
+    proc = _ps(
+        "[string](Get-ItemProperty -LiteralPath %s -Name Debugger "
+        "-ErrorAction SilentlyContinue).Debugger" % _ps_quote(key_path)
+    )
+    if proc.returncode != 0:
+        raise AssertionError(proc.stdout + proc.stderr)
+    return proc.stdout.strip()
+
+
 @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
 class InstallScriptTests(unittest.TestCase):
     def test_install_overrides(self):
@@ -254,6 +282,89 @@ class InstallScriptTests(unittest.TestCase):
                     )
             finally:
                 _remove_key(key)
+
+    def test_ifeo_registration_config_and_foreign_debugger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _make_payload_app(tmp)
+            base = os.path.join(app, "scripts")
+            build_dir = os.path.join(tmp, "build")
+            blitz_dir = os.path.join(tmp, "Blitz")
+            os.makedirs(blitz_dir)
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            parent = base_key + "\\IFEO"
+            key_path = parent + "\\Blitz.exe"
+            wrapper_exe = os.path.join(app, "wrapper", "BlitzNoAdsWrapper.exe")
+
+            install_args = [
+                "-Base",
+                base,
+                "-BuildDir",
+                build_dir,
+                "-SkipShortcuts",
+                "-SkipAutostart",
+                "-SkipUninstallRegister",
+                "-IfeoRootPath",
+                parent,
+                "-BlitzInstallDir",
+                blitz_dir,
+            ]
+
+            try:
+                proc = _ps_script(INSTALL, install_args, timeout=180)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                self.assertEqual(_debugger_value(key_path), '"' + wrapper_exe + '"')
+                self.assertIn("IFEO registered", proc.stdout)
+
+                config_path = os.path.join(app, "wrapper", "wrapper.config.json")
+                self.assertTrue(os.path.isfile(config_path), "wrapper config missing")
+                with open(config_path, encoding="utf-8") as fh:
+                    config = json.load(fh)
+                self.assertEqual(config["TargetExeName"], "Blitz.exe")
+                self.assertEqual(config["RealExeName"], "BlitzReal.exe")
+                self.assertEqual(_canonical(config["InstallDir"]), _canonical(blitz_dir))
+                self.assertEqual(
+                    _canonical(config["PacUrlFile"]),
+                    _canonical(os.path.join(build_dir, "blitz-pac-url.txt")),
+                )
+
+                # Uninstall removes only a BlitzNoAds-owned Debugger value.
+                uninstall = _ps_script(
+                    UNINSTALL,
+                    [
+                        "-Base",
+                        base,
+                        "-StatePath",
+                        os.path.join(tmp, "missing-state.json"),
+                        "-StartMenuDir",
+                        start_menu_dir,
+                        "-LauncherShortcutName",
+                        "BlitzNoAdsTest-" + uuid.uuid4().hex,
+                        "-IfeoRootPath",
+                        parent,
+                        "-BlitzInstallDir",
+                        blitz_dir,
+                    ],
+                    timeout=120,
+                )
+                self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
+                self.assertEqual(_debugger_value(key_path), "")
+
+                # A Debugger value owned by another tool is never overwritten.
+                foreign = "C:\\tools\\dbg.exe"
+                created = _ps(
+                    "New-Item -Path %s -Force | Out-Null; "
+                    "Set-ItemProperty -Path %s -Name Debugger -Value %s"
+                    % (_ps_quote(key_path), _ps_quote(key_path), _ps_quote(foreign))
+                )
+                self.assertEqual(created.returncode, 0, created.stderr)
+                second = _ps_script(INSTALL, install_args, timeout=180)
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertEqual(_debugger_value(key_path), foreign)
+                self.assertIn("another tool", second.stdout)
+            finally:
+                _remove_key(base_key)
 
     def test_uninstall_removes_start_menu_folder(self):
         with tempfile.TemporaryDirectory() as tmp:

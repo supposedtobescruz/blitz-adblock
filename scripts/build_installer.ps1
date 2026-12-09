@@ -35,6 +35,54 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# --- locate csc --------------------------------------------------------------
+$csc = $null
+foreach ($candidate in @(
+        'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
+        'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe')) {
+    if (Test-Path -LiteralPath $candidate) {
+        $csc = $candidate
+        break
+    }
+}
+if (-not $csc) {
+    throw 'csc.exe not found under the .NET Framework v4.0.30319 directory.'
+}
+
+function Invoke-Csc([string[]]$CscArguments) {
+    & $csc @CscArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "csc failed with exit code $LASTEXITCODE"
+    }
+}
+
+$frameworkDir = Split-Path -Parent $csc
+
+# --- build the IFEO wrapper first -------------------------------------------
+# The wrapper is a GUI-subsystem shim with no requestedExecutionLevel manifest:
+# it must run unelevated for any user, unlike Setup/Clean (requireAdministrator).
+# It goes into its own subdirectory so a release glob of <OutDir>\*.exe keeps
+# matching only Setup and Clean.
+$wrapperSource = Join-Path $repo 'installer\BlitzNoAdsWrapper.cs'
+$wrapperDir = Join-Path $OutDir 'wrapper'
+New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
+$wrapperExe = Join-Path $wrapperDir 'BlitzNoAdsWrapper.exe'
+if (Test-Path -LiteralPath $wrapperExe) {
+    Remove-Item -LiteralPath $wrapperExe -Force
+}
+$wrapperArguments = @(
+    '/nologo',
+    '/target:winexe',
+    '/optimize+',
+    "/out:$wrapperExe",
+    ('/reference:' + (Join-Path $frameworkDir 'System.dll')),
+    ('/reference:' + (Join-Path $frameworkDir 'System.Windows.Forms.dll')),
+    ('/reference:' + (Join-Path $frameworkDir 'System.Web.Extensions.dll')),
+    $wrapperSource
+)
+Invoke-Csc $wrapperArguments
+
 $stage = Join-Path $OutDir 'stage-payload'
 if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $stage -Recurse -Force
@@ -59,25 +107,18 @@ foreach ($file in @(
 Get-ChildItem -Path (Join-Path $stage 'scripts') -Directory -Filter '__pycache__' -Recurse |
     Remove-Item -Recurse -Force
 
+# The wrapper ships at the payload root as wrapper\BlitzNoAdsWrapper.exe, so
+# install.ps1 finds it at <appRoot>\wrapper after extraction (outside the Blitz
+# install directory the NSIS updater replaces).
+$stageWrapperDir = Join-Path $stage 'wrapper'
+New-Item -ItemType Directory -Force -Path $stageWrapperDir | Out-Null
+Copy-Item -LiteralPath $wrapperExe -Destination $stageWrapperDir -Force
+
 $zip = Join-Path $OutDir 'payload.zip'
 if (Test-Path -LiteralPath $zip) {
     Remove-Item -LiteralPath $zip -Force
 }
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-
-# --- locate csc --------------------------------------------------------------
-$csc = $null
-foreach ($candidate in @(
-        'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
-        'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe')) {
-    if (Test-Path -LiteralPath $candidate) {
-        $csc = $candidate
-        break
-    }
-}
-if (-not $csc) {
-    throw 'csc.exe not found under the .NET Framework v4.0.30319 directory.'
-}
 
 $source = Join-Path $repo 'installer\BlitzNoAdsSetup.cs'
 $cleanSource = Join-Path $repo 'installer\BlitzNoAdsClean.cs'
@@ -89,15 +130,6 @@ foreach ($path in @($exePath, $cleanExePath)) {
         Remove-Item -LiteralPath $path -Force
     }
 }
-
-function Invoke-Csc([string[]]$CscArguments) {
-    & $csc @CscArguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "csc failed with exit code $LASTEXITCODE"
-    }
-}
-
-$frameworkDir = Split-Path -Parent $csc
 $arguments = @(
     '/nologo',
     '/target:exe',
@@ -179,6 +211,11 @@ $cleanHash = (Get-FileHash -LiteralPath $cleanExePath -Algorithm SHA256).Hash
 Write-Host "cleaner: $cleanExePath"
 Write-Host "size: $($cleanExe.Length) bytes"
 Write-Host "sha256: $cleanHash"
+$wrapper = Get-Item -LiteralPath $wrapperExe
+$wrapperHash = (Get-FileHash -LiteralPath $wrapperExe -Algorithm SHA256).Hash
+Write-Host "wrapper: $wrapperExe"
+Write-Host "size: $($wrapper.Length) bytes"
+Write-Host "sha256: $wrapperHash"
 Write-Host "payload: $zip"
 if (-not $NoManifest) {
     Write-Host 'manifest: requireAdministrator (expect a UAC prompt on launch)'

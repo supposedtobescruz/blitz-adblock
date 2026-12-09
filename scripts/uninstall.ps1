@@ -1,6 +1,7 @@
 # Restores the original shortcut targets and Run values recorded in
-# build\wiring-state.json, removes the generated desktop launcher, and can
-# optionally remove the managed hosts block.
+# build\wiring-state.json, removes the generated desktop launcher, removes the
+# IFEO debugger value and BlitzReal hardlinks when they belong to BlitzNoAds,
+# and can optionally remove the managed hosts block.
 #
 # Only items that are still pointed at launch_noads.ps1 are restored. Anything
 # the user changed in the meantime is left alone with a warning. On a clean run
@@ -18,7 +19,9 @@ param(
     [switch]$DryRun,
     [switch]$RevertHosts,
     [string]$LauncherShortcutName = 'Blitz (no ads)',
-    [string]$StartMenuDir = ''
+    [string]$StartMenuDir = '',
+    [string]$IfeoRootPath = '',
+    [string]$BlitzInstallDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -139,6 +142,80 @@ if (Test-Path -LiteralPath $StartMenuDir) {
             Write-Warning "could not clean Start Menu folder $($StartMenuDir): $($_.Exception.Message)"
             $failures++
         }
+    }
+}
+
+# --- IFEO debugger and hardlink cleanup --------------------------------------
+# Remove only IFEO Debugger values that point at BlitzNoAds: a value owned by
+# another tool must survive uninstall. The BlitzReal.exe hardlinks live in the
+# Blitz install directory and are deleted by exact name only.
+$blitzDir = if ([string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
+    Join-Path $env:LOCALAPPDATA 'Programs\Blitz'
+}
+else {
+    $BlitzInstallDir
+}
+$ifeoRoots = if ([string]::IsNullOrWhiteSpace($IfeoRootPath)) {
+    @(
+        'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options',
+        'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    )
+}
+else {
+    @($IfeoRootPath)
+}
+
+foreach ($root in $ifeoRoots) {
+    $keyPath = Join-Path $root 'Blitz.exe'
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+        Write-Host "IFEO key not present: $keyPath"
+        continue
+    }
+    $debugger = $null
+    try {
+        $debugger = [string](Get-ItemProperty -LiteralPath $keyPath -Name Debugger -ErrorAction Stop).Debugger
+    }
+    catch {
+        $debugger = $null
+    }
+    if ([string]::IsNullOrEmpty($debugger)) {
+        Write-Host "IFEO key has no Debugger value: $keyPath"
+        continue
+    }
+    if ($debugger -notlike '*BlitzNoAds*') {
+        Write-Warning "IFEO Debugger belongs to another tool; left alone: $keyPath ($debugger)"
+        continue
+    }
+    if ($DryRun) {
+        Write-Host "would delete IFEO Debugger value: $keyPath"
+        continue
+    }
+    try {
+        Remove-ItemProperty -LiteralPath $keyPath -Name Debugger -ErrorAction Stop
+        Write-Host "deleted IFEO Debugger value: $keyPath"
+        $restored++
+    }
+    catch {
+        Write-Warning "could not delete IFEO Debugger value $($keyPath): $($_.Exception.Message)"
+        $failures++
+    }
+}
+
+foreach ($name in @('BlitzReal.exe', 'BlitzReal_wer.dll')) {
+    $hardlink = Join-Path $blitzDir $name
+    if (-not (Test-Path -LiteralPath $hardlink)) { continue }
+    if ($DryRun) {
+        Write-Host "would delete hardlink: $hardlink"
+        continue
+    }
+    try {
+        Remove-Item -LiteralPath $hardlink -Force -ErrorAction Stop
+        Write-Host "deleted hardlink: $hardlink"
+        $restored++
+    }
+    catch {
+        Write-Warning "could not delete hardlink $($hardlink): $($_.Exception.Message)"
+        $failures++
     }
 }
 

@@ -196,5 +196,28 @@ class NetlogRetentionTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
 
 
+class KillBlitzTests(unittest.TestCase):
+    def test_kills_and_polls_both_exe_names(self):
+        calls = []
+
+        class Result:
+            stdout = ""
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            return Result()
+
+        with mock.patch.object(verify.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(verify.time, "sleep"):
+            verify.kill_blitz()
+
+        taskkills = [call for call in calls if call[0] == "taskkill"]
+        self.assertEqual({call[4] for call in taskkills}, {"Blitz.exe", "BlitzReal.exe"})
+        tasklists = [call for call in calls if call[0] == "tasklist"]
+        filters = " ".join(" ".join(call) for call in tasklists)
+        self.assertIn("IMAGENAME eq Blitz.exe", filters)
+        self.assertIn("IMAGENAME eq BlitzReal.exe", filters)
+
+
 if __name__ == "__main__":
     unittest.main()

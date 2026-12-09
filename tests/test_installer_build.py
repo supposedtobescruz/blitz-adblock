@@ -85,6 +85,7 @@ class InstallerBuildTests(unittest.TestCase):
                 "scripts/install.ps1",
                 "scripts/launch_noads.ps1",
                 "data/public_suffix_list.dat",
+                "wrapper/BlitzNoAdsWrapper.exe",
                 "domains.txt",
             ):
                 self.assertIn(expected, names)

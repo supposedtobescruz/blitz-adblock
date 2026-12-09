@@ -1,0 +1,274 @@
+"""Hermetic tests for the IFEO wrapper (installer/BlitzNoAdsWrapper.cs).
+
+The wrapper and a recorder stand-in for Blitz are compiled with the in-box .NET
+Framework csc.exe into a temporary directory. The recorder writes its argv and
+its own exe name to FAKE_RECORD, so the hardlink refresh and the injected
+arguments are observed end to end without ever touching a real Blitz install,
+the registry or an IFEO key.
+
+Skipped when csc.exe is unavailable.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WRAPPER_SOURCE = os.path.join(ROOT, "installer", "BlitzNoAdsWrapper.cs")
+
+CSC_CANDIDATES = [
+    r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+    r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe",
+]
+CSC = next((path for path in CSC_CANDIDATES if os.path.exists(path)), None)
+
+PAC_URL = "data:application/x-ns-proxy-autoconfig,function%20FindProxyForURL()%7B%7D"
+
+RECORDER_SOURCE = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+internal static class FakeApp
+{
+    private static int Main(string[] args)
+    {
+        string path = Environment.GetEnvironmentVariable("FAKE_RECORD");
+        if (!string.IsNullOrEmpty(path))
+        {
+            string exe = Process.GetCurrentProcess().MainModule.FileName;
+            using (StreamWriter writer = new StreamWriter(path, false, new UTF8Encoding(false)))
+            {
+                writer.WriteLine(Path.GetFileName(exe));
+                foreach (string arg in args)
+                {
+                    writer.WriteLine(arg);
+                }
+            }
+        }
+
+        return 0;
+    }
+}
+"""
+
+
+def _csc(arguments, framework_dir, timeout=120):
+    result = subprocess.run(
+        [CSC, "/nologo"] + list(arguments),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise AssertionError("csc failed: %s\n%s" % (result.stdout, result.stderr))
+    return result
+
+
+def _wait_for_record(path, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, encoding="utf-8") as fh:
+                lines = [line.rstrip("\r\n") for line in fh if line.strip()]
+            if lines:
+                return lines
+        time.sleep(0.1)
+    raise AssertionError("recorder did not write %s" % path)
+
+
+@unittest.skipUnless(CSC, "in-box .NET Framework csc.exe is required")
+class WrapperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._build = tempfile.TemporaryDirectory()
+        cls.build = cls._build.name
+        cls.framework = os.path.dirname(CSC)
+
+        recorder_source = os.path.join(cls.build, "FakeApp.cs")
+        with open(recorder_source, "w", encoding="ascii") as fh:
+            fh.write(RECORDER_SOURCE)
+        cls.recorder = os.path.join(cls.build, "recorder.exe")
+        _csc(
+            [
+                "/target:exe",
+                "/optimize+",
+                "/out:" + cls.recorder,
+                "/reference:" + os.path.join(cls.framework, "System.dll"),
+                recorder_source,
+            ],
+            cls.framework,
+        )
+
+        cls.wrapper = os.path.join(cls.build, "BlitzNoAdsWrapper.exe")
+        _csc(
+            [
+                "/target:winexe",
+                "/optimize+",
+                "/out:" + cls.wrapper,
+                "/reference:" + os.path.join(cls.framework, "System.dll"),
+                "/reference:" + os.path.join(cls.framework, "System.Windows.Forms.dll"),
+                "/reference:" + os.path.join(cls.framework, "System.Web.Extensions.dll"),
+                WRAPPER_SOURCE,
+            ],
+            cls.framework,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._build.cleanup()
+
+    def setUp(self):
+        self._install = tempfile.TemporaryDirectory()
+        self.install_dir = self._install.name
+        self.target = os.path.join(self.install_dir, "FakeBlitz.exe")
+        self.real = os.path.join(self.install_dir, "FakeReal.exe")
+        shutil.copy2(self.recorder, self.target)
+        self.pac_file = os.path.join(self.install_dir, "pac-url.txt")
+        with open(self.pac_file, "w", encoding="ascii") as fh:
+            fh.write(PAC_URL + "\n")
+        self.config = os.path.join(self.install_dir, "wrapper.config.json")
+        with open(self.config, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "TargetExeName": "FakeBlitz.exe",
+                    "RealExeName": "FakeReal.exe",
+                    "InstallDir": self.install_dir,
+                    "PacUrlFile": self.pac_file,
+                    "ProxyPortFile": "",
+                },
+                fh,
+            )
+        self.log = os.path.join(self.install_dir, "build", "wrapper.log")
+
+    def tearDown(self):
+        self._install.cleanup()
+
+    def _write_config(self, proxy_port_file=""):
+        with open(self.config, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "TargetExeName": "FakeBlitz.exe",
+                    "RealExeName": "FakeReal.exe",
+                    "InstallDir": self.install_dir,
+                    "PacUrlFile": self.pac_file,
+                    "ProxyPortFile": proxy_port_file,
+                },
+                fh,
+            )
+
+    def _run(self, args, env_extra=None, timeout=60):
+        record = os.path.join(self.install_dir, "record-%s.txt" % uuid.uuid4().hex)
+        env = dict(os.environ)
+        env["BLITZ_NOADS_WRAPPER_CONFIG"] = self.config
+        env["FAKE_RECORD"] = record
+        env.pop("BLITZADBLOCK_DISABLE", None)
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(
+            [self.wrapper, self.target] + list(args),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = _wait_for_record(record)
+        return lines[0], lines[1:]
+
+    def _log_text(self):
+        if not os.path.exists(self.log):
+            return ""
+        with open(self.log, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_pac_injection_and_hardlink_refresh(self):
+        exe_name, argv = self._run(["--updated"])
+        self.assertEqual(exe_name, "FakeReal.exe")
+        self.assertEqual(argv, ["--updated", "--proxy-pac-url=" + PAC_URL, "--disable-quic"])
+        self.assertTrue(os.path.isfile(self.real))
+        self.assertEqual(os.path.getsize(self.real), os.path.getsize(self.target))
+        self.assertIn("refreshed hardlink", self._log_text())
+
+    def test_existing_pac_argument_is_not_duplicated(self):
+        provided = "--proxy-pac-url=data:application/x-ns-proxy-autoconfig,other"
+        exe_name, argv = self._run([provided])
+        self.assertEqual(exe_name, "FakeReal.exe")
+        self.assertEqual(argv, [provided])
+
+    def test_existing_proxy_server_argument_is_not_duplicated(self):
+        provided = "--proxy-server=127.0.0.1:14000"
+        _, argv = self._run([provided, "--disable-quic"])
+        self.assertEqual(argv, [provided, "--disable-quic"])
+
+    def test_child_type_launch_is_forwarded_unchanged(self):
+        _, argv = self._run(["--type=renderer", "--updated"])
+        self.assertEqual(argv, ["--type=renderer", "--updated"])
+
+    def test_kill_switch_skips_injection(self):
+        _, argv = self._run(["--updated"], env_extra={"BLITZADBLOCK_DISABLE": "1"})
+        self.assertEqual(argv, ["--updated"])
+
+    def test_invalid_pac_file_launches_without_injection(self):
+        with open(self.pac_file, "w", encoding="ascii") as fh:
+            fh.write("https://example.com/proxy.pac\n")
+        _, argv = self._run(["--updated"])
+        self.assertEqual(argv, ["--updated"])
+        self.assertIn("PAC URL invalid", self._log_text())
+
+    def test_proxy_mode_injects_recorded_loopback_port(self):
+        port_file = os.path.join(self.install_dir, "proxy-port.txt")
+        with open(port_file, "w", encoding="ascii") as fh:
+            fh.write("14000\n")
+        self._write_config(proxy_port_file=port_file)
+        _, argv = self._run(["--updated"])
+        self.assertEqual(
+            argv,
+            ["--updated", "--proxy-server=127.0.0.1:14000", "--disable-quic"],
+        )
+
+    def test_missing_proxy_port_file_falls_back_to_pac(self):
+        self._write_config(
+            proxy_port_file=os.path.join(self.install_dir, "proxy-port.txt")
+        )
+        _, argv = self._run(["--updated"])
+        self.assertEqual(argv, ["--updated", "--proxy-pac-url=" + PAC_URL, "--disable-quic"])
+
+    def test_existing_same_version_hardlink_is_not_recreated(self):
+        self._run(["--updated"])
+        before = os.stat(self.real).st_mtime_ns
+        log_before = self._log_text().count("refreshed hardlink")
+        self._run(["--updated"])
+        self.assertEqual(os.stat(self.real).st_mtime_ns, before)
+        self.assertEqual(self._log_text().count("refreshed hardlink"), log_before)
+
+    def test_deleted_hardlink_is_recreated(self):
+        self._run(["--updated"])
+        os.remove(self.real)
+        self.assertFalse(os.path.exists(self.real))
+        exe_name, _ = self._run(["--updated"])
+        self.assertEqual(exe_name, "FakeReal.exe")
+        self.assertTrue(os.path.isfile(self.real))
+        self.assertEqual(os.path.getsize(self.real), os.path.getsize(self.target))
+
+    def test_stale_hardlink_is_refreshed(self):
+        self._run(["--updated"])
+        # A different file standing in for an outdated Blitz.exe is replaced by
+        # a hardlink to the current target.
+        os.remove(self.real)
+        with open(self.real, "wb") as fh:
+            fh.write(b"not the real exe")
+        self._run(["--updated"])
+        self.assertEqual(os.path.getsize(self.real), os.path.getsize(self.target))
+
+
+if __name__ == "__main__":
+    unittest.main()

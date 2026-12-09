@@ -274,5 +274,18 @@ class LauncherParserTests(unittest.TestCase):
             self.assertEqual(_output_line(result.stdout, "ERRORS:"), "0", result.stdout)
 
 
+    def test_process_checks_cover_both_exe_names(self):
+        # With IFEO the real app process is BlitzReal.exe.
+        source = _read_launcher()
+        self.assertIn("Name='Blitz.exe' OR Name='BlitzReal.exe'", source)
+        self.assertIn("Get-Process -Name Blitz, BlitzReal", source)
+
+    def test_proxy_port_file_wiring(self):
+        source = _read_launcher()
+        self.assertIn("proxy-port.txt", source)
+        self.assertIn("Set-Content -LiteralPath $proxyPortFile", source)
+        self.assertIn("Remove-Item -LiteralPath $proxyPortFile", source)
+
+
 if __name__ == "__main__":
     unittest.main()
