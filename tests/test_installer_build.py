@@ -26,9 +26,9 @@ CSC_CANDIDATES = [
 CSC = next((path for path in CSC_CANDIDATES if os.path.exists(path)), None)
 
 
-def _run(args, timeout=240, cwd=None):
+def _run(args, timeout=240, cwd=None, stdin=None):
     return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        args, capture_output=True, text=True, timeout=timeout, cwd=cwd, stdin=stdin
     )
 
 
@@ -72,6 +72,12 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(exe), build.stdout)
             self.assertGreater(os.path.getsize(exe), 50 * 1024)
 
+            clean_exe = os.path.join(
+                out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version()
+            )
+            self.assertTrue(os.path.isfile(clean_exe), build.stdout)
+            self.assertGreater(os.path.getsize(clean_exe), 30 * 1024)
+
             payload = os.path.join(out_dir, "payload.zip")
             self.assertTrue(os.path.isfile(payload))
             names = _names(payload)
@@ -89,6 +95,35 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertIn("BlitzNoAds", dry.stdout)
             self.assertIn("app", dry.stdout)
             self.assertIn("payload entries", dry.stdout)
+
+            # --silent must skip every prompt; with --dry-run it returns at once.
+            silent_dry = _run(
+                [exe, "--silent", "--dry-run"],
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(silent_dry.returncode, 0, silent_dry.stdout + silent_dry.stderr)
+            self.assertIn("dry run", silent_dry.stdout)
+
+            clean_dry = _run(
+                [clean_exe, "--dry-run"],
+                timeout=30,
+                stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(clean_dry.returncode, 0, clean_dry.stdout + clean_dry.stderr)
+            self.assertIn("BlitzNoAds", clean_dry.stdout)
+            self.assertIn("app dir", clean_dry.stdout)
+            self.assertIn("IFEO", clean_dry.stdout)
+
+            clean_silent_dry = _run(
+                [clean_exe, "--silent", "--dry-run"],
+                timeout=30,
+                stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(
+                clean_silent_dry.returncode, 0,
+                clean_silent_dry.stdout + clean_silent_dry.stderr,
+            )
 
 
 if __name__ == "__main__":

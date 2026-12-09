@@ -24,8 +24,15 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 INSTALL = os.path.join(SCRIPTS, "install.ps1")
+UNINSTALL = os.path.join(SCRIPTS, "uninstall.ps1")
 
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+
+START_MENU_NAMES = (
+    "Blitz (no ads).lnk",
+    "Uninstall BlitzNoAds.lnk",
+    "BlitzNoAds Diagnose.lnk",
+)
 
 
 def _run(args, timeout=180):
@@ -118,6 +125,7 @@ class InstallScriptTests(unittest.TestCase):
             build_dir = os.path.join(tmp, "build")
             desktop_dir = os.path.join(tmp, "desktop")
             os.makedirs(desktop_dir)
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
             state_path = os.path.join(tmp, "wiring-state.json")
             key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
 
@@ -135,6 +143,8 @@ class InstallScriptTests(unittest.TestCase):
                         state_path,
                         "-DesktopDir",
                         desktop_dir,
+                        "-StartMenuDir",
+                        start_menu_dir,
                         "-UninstallKeyPath",
                         key,
                         "-SkipAutostart",
@@ -173,6 +183,13 @@ class InstallScriptTests(unittest.TestCase):
                 desktop_lnk = os.path.join(desktop_dir, "Blitz (no ads).lnk")
                 self.assertTrue(os.path.isfile(desktop_lnk))
 
+                # The Start Menu folder gets the three expected shortcuts.
+                for name in START_MENU_NAMES:
+                    self.assertTrue(
+                        os.path.isfile(os.path.join(start_menu_dir, name)),
+                        "missing Start Menu shortcut: %s" % name,
+                    )
+
                 # Uninstall entry exists with the expected values.
                 read = _ps(
                     "$p = Get-ItemProperty -Path %s; "
@@ -188,6 +205,86 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn("uninstall.ps1", values["UninstallString"])
             finally:
                 _remove_key(key)
+
+    def test_skip_desktop_and_start_menu_shortcuts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = os.path.join(tmp, "build")
+            desktop_dir = os.path.join(tmp, "desktop")
+            os.makedirs(desktop_dir)
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            shortcut_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcut_dir)
+            state_path = os.path.join(tmp, "wiring-state.json")
+            key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+
+            try:
+                proc = _ps_script(
+                    INSTALL,
+                    [
+                        "-Base",
+                        SCRIPTS,
+                        "-BuildDir",
+                        build_dir,
+                        "-ShortcutDirs",
+                        shortcut_dir,
+                        "-StatePath",
+                        state_path,
+                        "-DesktopDir",
+                        desktop_dir,
+                        "-StartMenuDir",
+                        start_menu_dir,
+                        "-UninstallKeyPath",
+                        key,
+                        "-SkipAutostart",
+                        "-SkipDesktopShortcut",
+                        "-SkipStartMenuShortcuts",
+                    ],
+                    timeout=180,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                self.assertFalse(
+                    os.path.exists(os.path.join(desktop_dir, "Blitz (no ads).lnk")),
+                    "desktop shortcut created despite -SkipDesktopShortcut",
+                )
+                for name in START_MENU_NAMES:
+                    self.assertFalse(
+                        os.path.exists(os.path.join(start_menu_dir, name)),
+                        "Start Menu shortcut created despite -SkipStartMenuShortcuts: %s" % name,
+                    )
+            finally:
+                _remove_key(key)
+
+    def test_uninstall_removes_start_menu_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            os.makedirs(start_menu_dir)
+            for name in START_MENU_NAMES:
+                with open(os.path.join(start_menu_dir, name), "wb"):
+                    pass
+
+            # A nonexistent state file short-circuits the restore path; the
+            # Start Menu cleanup still runs. The unique launcher name keeps the
+            # real desktop shortcut untouched.
+            proc = _ps_script(
+                UNINSTALL,
+                [
+                    "-Base",
+                    SCRIPTS,
+                    "-StatePath",
+                    os.path.join(tmp, "missing-wiring-state.json"),
+                    "-StartMenuDir",
+                    start_menu_dir,
+                    "-LauncherShortcutName",
+                    "BlitzNoAdsTest-" + uuid.uuid4().hex,
+                ],
+                timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse(
+                os.path.exists(start_menu_dir),
+                "Start Menu folder was not removed: %s" % proc.stdout,
+            )
 
 
 if __name__ == "__main__":

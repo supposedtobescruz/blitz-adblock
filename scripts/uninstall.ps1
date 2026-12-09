@@ -17,7 +17,8 @@ param(
     [string]$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run',
     [switch]$DryRun,
     [switch]$RevertHosts,
-    [string]$LauncherShortcutName = 'Blitz (no ads)'
+    [string]$LauncherShortcutName = 'Blitz (no ads)',
+    [string]$StartMenuDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,6 +93,50 @@ if (Test-Path -LiteralPath $launcherShortcut) {
         }
         catch {
             Write-Warning "could not delete launcher shortcut $($launcherShortcut): $($_.Exception.Message)"
+            $failures++
+        }
+    }
+}
+
+# --- Start Menu BlitzNoAds folder cleanup ------------------------------------
+if ($StartMenuDir -eq '') {
+    $StartMenuDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'BlitzNoAds'
+}
+$startMenuNames = @(
+    'Blitz (no ads).lnk',
+    'Uninstall BlitzNoAds.lnk',
+    'BlitzNoAds Diagnose.lnk'
+)
+if (Test-Path -LiteralPath $StartMenuDir) {
+    foreach ($name in $startMenuNames) {
+        $lnk = Join-Path $StartMenuDir $name
+        if (-not (Test-Path -LiteralPath $lnk)) { continue }
+        if ($DryRun) {
+            Write-Host "would delete Start Menu shortcut: $lnk"
+            continue
+        }
+        try {
+            Remove-Item -LiteralPath $lnk -Force -ErrorAction Stop
+            Write-Host "deleted Start Menu shortcut: $lnk"
+        }
+        catch {
+            Write-Warning "could not delete Start Menu shortcut $($lnk): $($_.Exception.Message)"
+            $failures++
+        }
+    }
+    if (-not $DryRun) {
+        try {
+            $leftovers = @(Get-ChildItem -LiteralPath $StartMenuDir -Force -ErrorAction Stop)
+            if ($leftovers.Count -eq 0) {
+                Remove-Item -LiteralPath $StartMenuDir -Force -ErrorAction Stop
+                Write-Host "removed Start Menu folder: $StartMenuDir"
+            }
+            else {
+                Write-Host "Start Menu folder kept (other entries): $StartMenuDir"
+            }
+        }
+        catch {
+            Write-Warning "could not clean Start Menu folder $($StartMenuDir): $($_.Exception.Message)"
             $failures++
         }
     }

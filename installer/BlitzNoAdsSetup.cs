@@ -24,21 +24,26 @@ namespace BlitzNoAds
         public static int Main(string[] args)
         {
             bool dryRun = false;
+            bool silent = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (string.Equals(args[i], "--dry-run", StringComparison.OrdinalIgnoreCase))
                 {
                     dryRun = true;
                 }
+                else if (string.Equals(args[i], "--silent", StringComparison.OrdinalIgnoreCase))
+                {
+                    silent = true;
+                }
             }
 
             try
             {
-                return Run(dryRun);
+                return Run(dryRun, silent);
             }
             catch (Exception ex)
             {
-                if (dryRun)
+                if (dryRun || silent)
                 {
                     Console.Error.WriteLine("error: " + ex);
                     return 1;
@@ -52,7 +57,7 @@ namespace BlitzNoAds
             }
         }
 
-        private static int Run(bool dryRun)
+        private static int Run(bool dryRun, bool silent)
         {
             string installDir = Path.Combine(
                 Path.Combine(
@@ -92,15 +97,30 @@ namespace BlitzNoAds
                     throw new FileNotFoundException("install.ps1 missing after extraction.", installScript);
                 }
 
-                int exitCode = RunInstaller(installDir, installScript, logPath);
+                bool createDesktopShortcut = true;
+                if (!silent)
+                {
+                    createDesktopShortcut = PromptDesktopShortcut();
+                }
+
+                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut);
                 if (exitCode != 0)
                 {
-                    MessageBox.Show(
-                        "Installation failed (install.ps1 exit code " + exitCode + ").\n\nSee log:\n" + logPath,
-                        "Blitz NoAds Setup",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
+                    if (!silent)
+                    {
+                        MessageBox.Show(
+                            "Installation failed (install.ps1 exit code " + exitCode + ").\n\nSee log:\n" + logPath,
+                            "Blitz NoAds Setup",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                    }
                     return 1;
+                }
+
+                if (silent)
+                {
+                    Console.WriteLine("[setup] installation complete (silent)");
+                    return 0;
                 }
 
                 DialogResult answer = MessageBox.Show(
@@ -125,6 +145,27 @@ namespace BlitzNoAds
                 }
                 return 0;
             }
+        }
+
+        private static bool PromptDesktopShortcut()
+        {
+            Console.Write("Create desktop shortcut? [Y/n]: ");
+            string answer;
+            try
+            {
+                answer = Console.ReadLine();
+            }
+            catch (IOException)
+            {
+                // No usable console (for example a detached launch): use the default.
+                return true;
+            }
+            if (string.IsNullOrWhiteSpace(answer))
+            {
+                return true;
+            }
+            answer = answer.Trim().ToLowerInvariant();
+            return !(answer == "n" || answer == "no");
         }
 
         private static bool dryRunReport(Stream payload)
@@ -191,7 +232,7 @@ namespace BlitzNoAds
             }
         }
 
-        private static int RunInstaller(string installDir, string installScript, string logPath)
+        private static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut)
         {
             string powershell = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -204,6 +245,10 @@ namespace BlitzNoAds
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = powershell;
             info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + installScript + "\"";
+            if (skipDesktopShortcut)
+            {
+                info.Arguments += " -SkipDesktopShortcut";
+            }
             info.WorkingDirectory = installDir;
             info.UseShellExecute = false;
             info.RedirectStandardOutput = true;

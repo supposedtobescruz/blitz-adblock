@@ -8,7 +8,8 @@
 #   * verify the payload landmarks (launcher, script, PSL, domains)
 #   * generate the PAC into build\ (Python sync/make, then make_pac.ps1 fallback)
 #   * retarget existing Blitz shortcuts and the autostart Run value
-#   * create the "Blitz (no ads)" desktop shortcut
+#   * create the "Blitz (no ads)" desktop shortcut (unless skipped)
+#   * create a Start Menu BlitzNoAds folder with launch/uninstall/diagnose links
 #   * register an uninstall entry under HKCU so Windows Settings can remove it
 #
 # Individual steps are best effort: a failure is logged and the remaining steps
@@ -19,9 +20,12 @@ param(
     [string[]]$ShortcutDirs = @(),
     [string]$StatePath = '',
     [string]$DesktopDir = '',
+    [string]$StartMenuDir = '',
     [string]$UninstallKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds',
     [switch]$SkipUninstallRegister,
     [switch]$SkipShortcuts,
+    [switch]$SkipDesktopShortcut,
+    [switch]$SkipStartMenuShortcuts,
     [switch]$SkipAutostart
 )
 
@@ -125,6 +129,10 @@ else {
 }
 
 # --- shortcuts and autostart wiring -----------------------------------------
+if ($StartMenuDir -eq '') {
+    $StartMenuDir = Join-Path ([Environment]::GetFolderPath('Programs')) 'BlitzNoAds'
+}
+
 if (-not $SkipShortcuts) {
     try {
         $retargetArgs = @{
@@ -140,14 +148,77 @@ if (-not $SkipShortcuts) {
         Write-InstallLog "WARNING: shortcut retarget failed: $($_.Exception.Message)"
     }
 
-    try {
-        $shortcutArgs = @{ Base = $Base }
-        if ($DesktopDir) { $shortcutArgs['DesktopDir'] = $DesktopDir }
-        & (Join-Path $Base 'make_shortcut.ps1') @shortcutArgs
-        Write-InstallLog 'desktop shortcut created'
+    if (-not $SkipDesktopShortcut) {
+        try {
+            $shortcutArgs = @{ Base = $Base }
+            if ($DesktopDir) { $shortcutArgs['DesktopDir'] = $DesktopDir }
+            & (Join-Path $Base 'make_shortcut.ps1') @shortcutArgs
+            Write-InstallLog 'desktop shortcut created'
+        }
+        catch {
+            Write-InstallLog "WARNING: desktop shortcut failed: $($_.Exception.Message)"
+        }
     }
-    catch {
-        Write-InstallLog "WARNING: desktop shortcut failed: $($_.Exception.Message)"
+    else {
+        Write-InstallLog 'desktop shortcut skipped (-SkipDesktopShortcut)'
+    }
+
+    if (-not $SkipStartMenuShortcuts) {
+        try {
+            $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $launcher = Join-Path $Base 'launch_noads.ps1'
+            $uninstallScript = Join-Path $Base 'uninstall.ps1'
+            $diagnoseScript = Join-Path $Base 'diagnose_shortcut.ps1'
+            $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
+            $blitzDir = Split-Path -Parent $blitzExe
+
+            New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
+            $shell = New-Object -ComObject WScript.Shell
+
+            $links = @(
+                @{
+                    Name        = 'Blitz (no ads)'
+                    Arguments   = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
+                    WorkingDir  = $blitzDir
+                    Icon        = $blitzExe
+                    Description = 'Blitz with ad domains routed to a dead proxy (Blitz process only)'
+                },
+                @{
+                    Name        = 'Uninstall BlitzNoAds'
+                    Arguments   = '-NoProfile -ExecutionPolicy Bypass -File "' + $uninstallScript + '"'
+                    WorkingDir  = $Base
+                    Icon        = ''
+                    Description = 'Remove the Blitz NoAds shortcuts and wiring'
+                },
+                @{
+                    Name        = 'BlitzNoAds Diagnose'
+                    Arguments   = '-NoProfile -ExecutionPolicy Bypass -File "' + $diagnoseScript + '"'
+                    WorkingDir  = $Base
+                    Icon        = ''
+                    Description = 'Print a Blitz NoAds diagnostic report'
+                }
+            )
+
+            foreach ($link in $links) {
+                $lnk = Join-Path $StartMenuDir ($link.Name + '.lnk')
+                $shortcut = $shell.CreateShortcut($lnk)
+                $shortcut.TargetPath = $powershellExe
+                $shortcut.Arguments = [string]$link.Arguments
+                $shortcut.WorkingDirectory = [string]$link.WorkingDir
+                if ($link.Icon -and (Test-Path -LiteralPath $link.Icon)) {
+                    $shortcut.IconLocation = "$($link.Icon),0"
+                }
+                $shortcut.Description = [string]$link.Description
+                $shortcut.Save()
+            }
+            Write-InstallLog "Start Menu shortcuts created: $StartMenuDir"
+        }
+        catch {
+            Write-InstallLog "WARNING: Start Menu shortcuts failed: $($_.Exception.Message)"
+        }
+    }
+    else {
+        Write-InstallLog 'Start Menu shortcuts skipped (-SkipStartMenuShortcuts)'
     }
 }
 else {
