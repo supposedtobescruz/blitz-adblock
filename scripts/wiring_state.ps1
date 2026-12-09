@@ -4,6 +4,11 @@
 # The state records the first original target of every shortcut and Run value
 # that was retargeted through launch_noads.ps1. First-seen values win so repeated
 # retarget/repair runs never overwrite an original with launcher values.
+#
+# Every save reloads the state while holding an exclusive lock file and merges
+# first-seen entries before the atomic replace, so parallel writers cannot lose
+# each other's records. A corrupt state file is reported and thrown instead of
+# being silently replaced, so callers can skip the affected item.
 
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseApprovedVerbs', '', Justification = 'Load-WiringState is part of the wiring state contract used by sibling scripts.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Get-WiringShortcutDirs returns a list of directories by design.')]
@@ -50,6 +55,8 @@ function Load-WiringState {
     try {
         $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($raw)) {
+            # An empty file carries no recorded originals; treat it like a
+            # missing state file instead of a parse failure.
             return (New-WiringState)
         }
         $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
@@ -63,7 +70,8 @@ function Load-WiringState {
         }
     }
     catch {
-        return (New-WiringState)
+        Write-Warning "wiring state is corrupt: $Path - $($_.Exception.Message)"
+        throw "wiring state is corrupt: $Path"
     }
 }
 
@@ -93,7 +101,53 @@ function Test-WiringRunValueSaved {
     return $false
 }
 
-function Save-WiringState {
+function Open-WiringStateLock {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StatePath
+    )
+    $dir = Split-Path -Parent $StatePath
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $lockPath = $StatePath + '.lock'
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            $stream = [IO.File]::Open(
+                $lockPath,
+                [IO.FileMode]::OpenOrCreate,
+                [IO.FileAccess]::ReadWrite,
+                [IO.FileShare]::None
+            )
+            return [pscustomobject]@{
+                Path   = $lockPath
+                Stream = $stream
+            }
+        }
+        catch {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    throw "state lock timeout: $lockPath"
+}
+
+function Close-WiringStateLock {
+    param(
+        $Lock
+    )
+    if ($null -eq $Lock) { return }
+    $stream = $Lock.Stream
+    if ($null -ne $stream) {
+        try { $stream.Dispose() }
+        catch { Write-Verbose "lock dispose failed: $($_.Exception.Message)" }
+    }
+    # Best effort: another waiter may hold the file, in which case it is left
+    # for its own close to remove. OpenOrCreate makes a stale file harmless
+    # either way.
+    Remove-Item -LiteralPath $Lock.Path -Force -ErrorAction SilentlyContinue
+}
+
+function Write-WiringStateFile {
     param(
         [Parameter(Mandatory = $true)]
         [string]$StatePath,
@@ -106,10 +160,35 @@ function Save-WiringState {
     if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
-    $tempPath = $StatePath + '.tmp'
-    $json = $State | ConvertTo-Json -Depth 6
-    Set-Content -LiteralPath $tempPath -Value $json -Encoding UTF8 -Force
-    Move-Item -LiteralPath $tempPath -Destination $StatePath -Force
+    # Unique per process and save: a shared fixed .tmp would let parallel
+    # writers clobber each other's temp file before the atomic replace.
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $tempPath = $StatePath + '.tmp-' + $PID + '-' + $suffix
+    try {
+        $json = $State | ConvertTo-Json -Depth 6
+        Set-Content -LiteralPath $tempPath -Value $json -Encoding UTF8 -Force -ErrorAction Stop
+        Move-Item -LiteralPath $tempPath -Destination $StatePath -Force -ErrorAction Stop
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Save-WiringState {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StatePath,
+        $State
+    )
+    $lock = Open-WiringStateLock -StatePath $StatePath
+    try {
+        Write-WiringStateFile -StatePath $StatePath -State $State
+    }
+    finally {
+        Close-WiringStateLock -Lock $lock
+    }
 }
 
 function Save-WiringShortcut {
@@ -124,20 +203,28 @@ function Save-WiringShortcut {
         [string]$IconLocation = '',
         [string]$Description = ''
     )
-    $state = Load-WiringState -Path $StatePath
-    if (Test-WiringShortcutSaved -State $state -Path $Path) {
-        return
+    $lock = Open-WiringStateLock -StatePath $StatePath
+    try {
+        # Reload inside the lock so a concurrent writer's entry is merged
+        # rather than overwritten.
+        $state = Load-WiringState -Path $StatePath
+        if (Test-WiringShortcutSaved -State $state -Path $Path) {
+            return
+        }
+        $entry = [pscustomobject]@{
+            path             = $Path
+            targetPath       = $TargetPath
+            arguments        = $Arguments
+            workingDirectory = $WorkingDirectory
+            iconLocation     = $IconLocation
+            description      = $Description
+        }
+        $state.shortcuts = @($state.shortcuts) + $entry
+        Write-WiringStateFile -StatePath $StatePath -State $state
     }
-    $entry = [pscustomobject]@{
-        path             = $Path
-        targetPath       = $TargetPath
-        arguments        = $Arguments
-        workingDirectory = $WorkingDirectory
-        iconLocation     = $IconLocation
-        description      = $Description
+    finally {
+        Close-WiringStateLock -Lock $lock
     }
-    $state.shortcuts = @($state.shortcuts) + $entry
-    Save-WiringState -StatePath $StatePath -State $state
 }
 
 function Save-WiringRunValue {
@@ -148,14 +235,22 @@ function Save-WiringRunValue {
         [string]$Name,
         [string]$Value = ''
     )
-    $state = Load-WiringState -Path $StatePath
-    if (Test-WiringRunValueSaved -State $state -Name $Name) {
-        return
+    $lock = Open-WiringStateLock -StatePath $StatePath
+    try {
+        # Reload inside the lock so a concurrent writer's entry is merged
+        # rather than overwritten.
+        $state = Load-WiringState -Path $StatePath
+        if (Test-WiringRunValueSaved -State $state -Name $Name) {
+            return
+        }
+        $entry = [pscustomobject]@{
+            name  = $Name
+            value = $Value
+        }
+        $state.runValues = @($state.runValues) + $entry
+        Write-WiringStateFile -StatePath $StatePath -State $state
     }
-    $entry = [pscustomobject]@{
-        name  = $Name
-        value = $Value
+    finally {
+        Close-WiringStateLock -Lock $lock
     }
-    $state.runValues = @($state.runValues) + $entry
-    Save-WiringState -StatePath $StatePath -State $state
 }
