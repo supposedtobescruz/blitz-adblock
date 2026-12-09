@@ -1,0 +1,9 @@
+* text=auto eol=crlf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.exe binary
+*.zip binary
+*.dat binary
+*.asar binary

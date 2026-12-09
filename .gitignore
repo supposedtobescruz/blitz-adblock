@@ -1,18 +1,61 @@
 # generated artifacts
 build/
 
+# local machine state — never commit (may contain absolute user paths)
+wrapper/
+.opencode/
+
 # binaries and blitz data
 *.asar
 *.asar.backup
 *.dmp
 *.log
+*.zip
 
 # python
 __pycache__/
 *.pyc
+*.pyo
+.venv/
+venv/
+env/
+.eggs/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+
+# build outputs / packaging
+dist/
+out/
+node_modules/
+
+# misc temp files
+*.tmp
+*.bak
+*.orig
+*~
+*.swp
+.env
+.env.*
+
+# test results
+TestResults/
+*.trx
 
 # editors / os
 .vscode/
 .idea/
+*.user
+*.suo
 Thumbs.db
+ehthumbs.db
+Desktop.ini
 desktop.ini
+.DS_Store
