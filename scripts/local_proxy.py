@@ -20,9 +20,19 @@ Usage:
                           [--max-seconds 43200] [--watch-pid PID]
                           [--watch-blitz] [--watch-interval 2]
                           [--startup-grace 30] [--no-watch]
+                          [--allow-private-targets]
 
 Port 0 asks the OS for an ephemeral port; the chosen port is printed as
 ``PORT <n>`` on stdout (flushed) so a launcher can read it.
+
+SSRF guard: after the name-level decision, every target host is resolved (IP
+literals are used directly) and every resolved address is rejected when it is
+loopback, private, link-local, multicast, reserved or unspecified. The proxy
+then connects to the validated IP literal, never to the name. An allowlisted
+name still goes through the IP check: the name allowlist is an ad-filter
+exception, not an SSRF exception. ``--allow-private-targets`` disables that
+check and exists for hermetic tests only; the production launcher never passes
+it.
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import ipaddress
 import os
 import select
 import socket
@@ -43,6 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 
+import logutil  # noqa: E402
 import make_pac  # noqa: E402
 
 LOOPBACK = "127.0.0.1"
@@ -109,6 +121,31 @@ def _suffix_match(host: str, entries) -> bool:
     return False
 
 
+def load_proxy_domains(path: str) -> list[str]:
+    """Read the domain file with proxy-filter semantics.
+
+    ``make_pac.load_domains`` deliberately rejects IP literals and public
+    suffixes because PAC generation collapses them away. The proxy filter is
+    different: exact/suffix/registrable matching makes an IP literal or a bare
+    suffix a legitimate entry, so this loader only strips comments, blank
+    lines, whitespace, trailing dots and letter case, and drops duplicates.
+    """
+    seen = set()
+    domains = []
+    with open(path, encoding="utf-8-sig") as fh:
+        for line in fh:
+            raw = line.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            domain = raw.lower().rstrip(".")
+            if not domain or any(ch.isspace() for ch in domain):
+                continue
+            if domain not in seen:
+                seen.add(domain)
+                domains.append(domain)
+    return domains
+
+
 class DomainFilter:
     """Block decision shared with the PAC's suffix/registrable-domain logic."""
 
@@ -126,7 +163,7 @@ class DomainFilter:
 
     @classmethod
     def from_file(cls, path: str) -> "DomainFilter":
-        return cls(make_pac.load_domains(path))
+        return cls(load_proxy_domains(path))
 
     def is_blocked(self, host: str) -> bool:
         host = normalize_host(host)
@@ -144,10 +181,16 @@ class DomainFilter:
 
 
 class Logger:
-    """Append-only line logger shared by all handler threads."""
+    """Append-only line logger shared by all handler threads.
 
-    def __init__(self, path: str | None):
+    The log is rotated through :func:`logutil.rotate_log` before an append once
+    it grew past ``max_bytes`` (1 MB by default). Rotation closes the handle
+    first so Windows can rename the file.
+    """
+
+    def __init__(self, path: str | None, max_bytes: int = logutil.DEFAULT_MAX_BYTES):
         self.path = path
+        self.max_bytes = max_bytes
         self.lock = threading.Lock()
         self.fh = None
         if path:
@@ -156,12 +199,36 @@ class Logger:
                 os.makedirs(directory, exist_ok=True)
             self.fh = open(path, "a", encoding="utf-8", buffering=1)
 
+    def _rotate_if_needed(self) -> None:
+        if not self.fh or not self.path:
+            return
+        try:
+            if os.path.getsize(self.path) <= self.max_bytes:
+                return
+        except OSError:
+            return
+        try:
+            self.fh.close()
+        except OSError:
+            pass
+        try:
+            logutil.rotate_log(self.path, self.max_bytes)
+        finally:
+            try:
+                self.fh = open(self.path, "a", encoding="utf-8", buffering=1)
+            except OSError:
+                self.fh = None
+
     def log(self, message: str) -> None:
         line = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
         with self.lock:
+            self._rotate_if_needed()
             if self.fh:
-                self.fh.write(line + "\n")
-                self.fh.flush()
+                try:
+                    self.fh.write(line + "\n")
+                    self.fh.flush()
+                except OSError:
+                    pass
         try:
             print(line, flush=True)
         except OSError:
@@ -271,10 +338,24 @@ def make_alive_check(args) -> callable:
     return lambda: True
 
 
-def read_header(sock: socket.socket, limit: int = MAX_HEADER_BYTES):
-    """Read through the first CRLFCRLF; return (head, bytes_after_header)."""
+def read_header(sock: socket.socket, limit: int = MAX_HEADER_BYTES,
+                deadline: float | None = None, clock=time.monotonic):
+    """Read through the first CRLFCRLF; return (head, bytes_after_header).
+
+    ``deadline`` is an absolute ``time.monotonic`` value; a client that drips
+    header bytes without ever finishing is cut off instead of holding the
+    handler forever. ``clock`` is injectable for tests.
+    """
     data = b""
     while b"\r\n\r\n" not in data:
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError("header read deadline exceeded")
+            try:
+                sock.settimeout(remaining)
+            except OSError:
+                pass
         chunk = sock.recv(4096)
         if not chunk:
             return data, b""
@@ -310,22 +391,243 @@ def header_value(headers, wanted: str) -> str | None:
 
 
 def content_length(headers) -> int:
-    value = header_value(headers, "content-length")
-    if not value:
+    """Return the single Content-Length value or raise ValueError.
+
+    More than one Content-Length header, or a non-numeric/negative value, is a
+    request-smuggling ambiguity: the caller answers 400 and closes.
+    """
+    values = [value for name, value in headers if name.lower() == "content-length"]
+    if not values:
         return 0
+    if len(values) > 1:
+        raise ValueError("duplicate Content-Length headers")
+    text = values[0].strip()
+    if not text.isdigit():
+        raise ValueError("invalid Content-Length: %r" % values[0])
+    return int(text)
+
+
+def body_is_chunked(headers) -> bool:
+    values = [value for name, value in headers if name.lower() == "transfer-encoding"]
+    if not values:
+        return False
+    tokens = [token.strip().lower() for value in values for token in value.split(",")]
+    return "chunked" in tokens
+
+
+class TargetResolutionError(Exception):
+    """The target host did not resolve to at least one address."""
+
+
+class BlockedTargetError(Exception):
+    """A resolved target address is in a range the proxy refuses to reach."""
+
+    def __init__(self, ip: str):
+        super().__init__(ip)
+        self.ip = ip
+
+
+def ip_is_blocked(value) -> bool:
+    """True for loopback/private/link-local/multicast/reserved/unspecified IPs.
+
+    IPv4-mapped IPv6 addresses are unwrapped first so ``::ffff:127.0.0.1``
+    cannot slip past the loopback check.
+    """
+    address = value
+    if not isinstance(address, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        address = ipaddress.ip_address(str(value).strip("[]"))
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return bool(
+        address.is_loopback
+        or address.is_private
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    )
+
+
+def first_blocked_ip(ips):
+    """Pure IP decision shared by the proxy and the tests.
+
+    Returns the first blocked IP as text, or None when every address is
+    acceptable. Unparseable text fails closed (treated as blocked).
+    """
+    for value in ips:
+        try:
+            blocked = ip_is_blocked(value)
+        except ValueError:
+            return str(value)
+        if blocked:
+            return str(value)
+    return None
+
+
+def ip_literal(host: str):
     try:
-        return max(0, int(value))
+        return ipaddress.ip_address(host.strip("[]"))
     except ValueError:
-        return 0
+        return None
+
+
+def _system_resolver(host: str, port: int, timeout: float):
+    """Resolve ``host`` to ``(family, ip)`` pairs with a bounded wait.
+
+    ``socket.getaddrinfo`` has no timeout parameter, so the call runs in a
+    helper thread and the join bounds the client thread's wait.
+    """
+    result = {}
+
+    def work():
+        try:
+            result["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # re-raised in the caller's thread
+            result["error"] = exc
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TargetResolutionError("resolver timeout after %.1fs" % timeout)
+    if "error" in result:
+        raise TargetResolutionError(str(result["error"]))
+    return [(info[0], info[4][0]) for info in result.get("infos", [])]
+
+
+def resolve_target_ips(host: str, port: int, timeout: float, resolver=None):
+    """Return IP strings for ``host``; IP literals bypass the resolver."""
+    literal = ip_literal(host)
+    if literal is not None:
+        return [str(literal)]
+    resolve = resolver or _system_resolver
+    try:
+        pairs = list(resolve(host, port, timeout))
+    except TargetResolutionError:
+        raise
+    except (socket.gaierror, socket.timeout, OSError, ValueError) as exc:
+        raise TargetResolutionError(str(exc)) from exc
+    ips = []
+    for _family, ip in pairs:
+        text = str(ip).strip("[]")
+        if text and text not in ips:
+            ips.append(text)
+    if not ips:
+        raise TargetResolutionError("empty address list for %s" % host)
+    return ips
+
+
+def validated_target_ips(host: str, port: int, timeout: float, resolver=None,
+                         allow_private: bool = False):
+    """Resolve and validate a target, returning IP strings safe to connect to.
+
+    The name-level allowlist is not consulted here on purpose: an allowlisted
+    name still must not resolve into loopback/private space.
+    """
+    ips = resolve_target_ips(host, port, timeout, resolver)
+    if allow_private:
+        return ips
+    blocked = first_blocked_ip(ips)
+    if blocked is not None:
+        raise BlockedTargetError(blocked)
+    return ips
+
+
+def connect_validated(ips, port: int, timeout: float) -> socket.socket:
+    """Connect to the first validated IP that accepts the connection."""
+    last_error = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout=timeout)
+        except OSError as exc:
+            last_error = exc
+    raise last_error or OSError("no validated address to connect")
+
+
+def absolute_host_header(parsed, host: str, port: int) -> str:
+    """Rebuild the Host value from the absolute-form URL."""
+    shown = host
+    if ":" in host and not host.startswith("["):
+        shown = "[%s]" % host
+    default_port = 443 if parsed.scheme == "https" else 80
+    if parsed.port is not None and port != default_port:
+        return "%s:%d" % (shown, port)
+    return shown
+
+
+class ChunkedTracker:
+    """Detect the end of a chunked body while forwarding raw bytes untouched.
+
+    It only parses enough framing to know when the terminal chunk and its
+    trailer section ended; the proxy forwards the original bytes as-is.
+    """
+
+    def __init__(self):
+        self.buf = b""
+        self.state = "size"
+        self.remaining = 0
+        self.done = False
+
+    def feed(self, data: bytes) -> bool:
+        self.buf += data
+        self._advance()
+        return self.done
+
+    def _advance(self) -> None:
+        while not self.done:
+            if self.state == "size":
+                index = self.buf.find(b"\r\n")
+                if index == -1:
+                    if len(self.buf) > 8192:
+                        raise ValueError("chunk size line too long")
+                    return
+                line = self.buf[:index].strip()
+                self.buf = self.buf[index + 2:]
+                size_text = line.split(b";", 1)[0].strip()
+                try:
+                    size = int(size_text, 16)
+                except ValueError:
+                    raise ValueError("invalid chunk size: %r" % size_text)
+                if size < 0:
+                    raise ValueError("negative chunk size")
+                self.remaining = size
+                self.state = "data" if size else "trailers"
+            elif self.state == "data":
+                take = min(len(self.buf), self.remaining)
+                self.buf = self.buf[take:]
+                self.remaining -= take
+                if self.remaining:
+                    return
+                if len(self.buf) < 2:
+                    return
+                if self.buf[:2] != b"\r\n":
+                    raise ValueError("invalid chunk terminator")
+                self.buf = self.buf[2:]
+                self.state = "size"
+            else:
+                index = self.buf.find(b"\r\n")
+                if index == -1:
+                    if len(self.buf) > 8192:
+                        raise ValueError("trailer section too long")
+                    return
+                if index == 0:
+                    self.buf = self.buf[2:]
+                    self.done = True
+                    return
+                self.buf = self.buf[index + 2:]
 
 
 class ProxyServer:
     def __init__(self, domain_filter: DomainFilter, logger: Logger, port: int = 0,
-                 timeout: float = 10.0, max_clients: int = MAX_CLIENTS):
+                 timeout: float = 10.0, max_clients: int = MAX_CLIENTS,
+                 resolver=None, allow_private_targets: bool = False):
         assert LOOPBACK == "127.0.0.1"
         self.domain_filter = domain_filter
         self.logger = logger
         self.timeout = timeout
+        self.resolver = resolver
+        self.allow_private_targets = allow_private_targets
         self.semaphore = threading.BoundedSemaphore(max_clients)
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -400,7 +702,9 @@ class ProxyServer:
         upstream = None
         client.settimeout(self.timeout)
         try:
-            head, rest = read_header(client)
+            deadline = time.monotonic() + self.timeout
+            head, rest = read_header(client, deadline=deadline)
+            client.settimeout(self.timeout)
             if not head:
                 return
             method, target, version, headers = parse_request(head)
@@ -408,6 +712,8 @@ class ProxyServer:
                 self._handle_connect(client, target, shutdown, rest)
                 return
             self._handle_http(client, method, target, version, headers, rest, shutdown)
+        except TimeoutError as exc:
+            self.logger.log("TIMEOUT %s" % exc)
         except (ValueError, OSError) as exc:
             self.logger.log("ERROR %s" % exc)
         finally:
@@ -417,23 +723,33 @@ class ProxyServer:
                 except OSError:
                     pass
 
+    def _validated_ips(self, host: str, port: int):
+        # Name allowlist is an ad-filter exception only; this IP validation runs
+        # for every target, allowlisted names included.
+        return validated_target_ips(
+            host, port, self.timeout, self.resolver, self.allow_private_targets
+        )
+
     def _handle_connect(self, client: socket.socket, target: str,
                         shutdown: threading.Event, rest: bytes) -> None:
         host, port = split_host_port(target, 443)
         shown = normalize_host(host)
         if self.domain_filter.is_blocked(host):
             self.logger.log("BLOCK CONNECT %s:%d" % (shown, port))
-            try:
-                client.sendall(
-                    b"HTTP/1.1 403 Forbidden\r\n"
-                    b"Content-Length: 0\r\n"
-                    b"Connection: close\r\n\r\n"
-                )
-            except OSError:
-                pass
+            self._send_simple(client, b"403 Forbidden", b"403 Forbidden\n")
             return
-        self.logger.log("ALLOW CONNECT %s:%d" % (shown, port))
-        upstream = socket.create_connection((host, port), timeout=self.timeout)
+        try:
+            ips = self._validated_ips(host, port)
+        except TargetResolutionError as exc:
+            self.logger.log("BLOCK-DNS CONNECT %s:%d %s" % (shown, port, exc))
+            self._send_simple(client, b"502 Bad Gateway", b"dns failure\n")
+            return
+        except BlockedTargetError as exc:
+            self.logger.log("BLOCK-IP CONNECT %s:%d %s" % (shown, port, exc.ip))
+            self._send_simple(client, b"403 Forbidden", b"403 Forbidden\n")
+            return
+        self.logger.log("ALLOW CONNECT %s:%d ip=%s" % (shown, port, ",".join(ips)))
+        upstream = connect_validated(ips, port, self.timeout)
         try:
             upstream.settimeout(self.timeout)
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -450,12 +766,21 @@ class ProxyServer:
                      version: str, headers, rest: bytes,
                      shutdown: threading.Event) -> None:
         parsed = urllib.parse.urlsplit(target)
-        if parsed.scheme and parsed.netloc:
+        absolute = bool(parsed.scheme and parsed.netloc)
+        if absolute:
             host = parsed.hostname or ""
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            try:
+                explicit_port = parsed.port
+            except ValueError:
+                self._send_simple(client, b"400 Bad Request", b"bad target port\n")
+                return
+            port = explicit_port or (443 if parsed.scheme == "https" else 80)
             path = parsed.path or "/"
             if parsed.query:
                 path += "?" + parsed.query
+            if not host:
+                self._send_simple(client, b"400 Bad Request", b"bad target\n")
+                return
         else:
             host_header = header_value(headers, "host")
             if not host_header:
@@ -464,40 +789,60 @@ class ProxyServer:
             host, port = split_host_port(host_header, 80)
             path = target
 
+        try:
+            chunked = body_is_chunked(headers)
+            length = 0 if chunked else content_length(headers)
+        except ValueError as exc:
+            self.logger.log("BAD-REQUEST %s" % exc)
+            self._send_simple(client, b"400 Bad Request", b"bad request framing\n")
+            return
+        if length > MAX_BODY_BYTES:
+            self.logger.log("BAD-REQUEST body too large")
+            self._send_simple(client, b"400 Bad Request", b"body too large\n")
+            return
+
         shown = normalize_host(host)
         if self.domain_filter.is_blocked(host):
             self.logger.log("BLOCK HTTP %s" % shown)
             self._send_simple(client, b"403 Forbidden", b"403 Forbidden\n")
             return
 
-        self.logger.log("ALLOW HTTP %s" % shown)
-        upstream = socket.create_connection((host, port), timeout=self.timeout)
+        try:
+            ips = self._validated_ips(host, port)
+        except TargetResolutionError as exc:
+            self.logger.log("BLOCK-DNS HTTP %s %s" % (shown, exc))
+            self._send_simple(client, b"502 Bad Gateway", b"dns failure\n")
+            return
+        except BlockedTargetError as exc:
+            self.logger.log("BLOCK-IP HTTP %s %s" % (shown, exc.ip))
+            self._send_simple(client, b"403 Forbidden", b"403 Forbidden\n")
+            return
+
+        self.logger.log("ALLOW HTTP %s ip=%s" % (shown, ",".join(ips)))
+        upstream = connect_validated(ips, port, self.timeout)
         try:
             upstream.settimeout(self.timeout)
             request_line = "%s %s %s\r\n" % (method, path, version)
             forwarded = [request_line.encode("latin-1")]
             for name, value in headers:
-                if name.lower() in ("proxy-connection", "proxy-authorization"):
+                lower = name.lower()
+                if lower in ("proxy-connection", "proxy-authorization"):
+                    continue
+                if absolute and lower == "host":
                     continue
                 forwarded.append(("%s: %s\r\n" % (name, value)).encode("latin-1"))
+            if absolute:
+                forwarded.append(
+                    ("Host: %s\r\n" % absolute_host_header(parsed, host, port)
+                     ).encode("latin-1")
+                )
             forwarded.append(b"\r\n")
             upstream.sendall(b"".join(forwarded))
 
-            length = content_length(headers)
-            if length > MAX_BODY_BYTES:
-                raise ValueError("request body too large")
-            if length:
-                remaining = length
-                if rest:
-                    piece = rest[:remaining]
-                    upstream.sendall(piece)
-                    remaining -= len(piece)
-                while remaining > 0 and not shutdown.is_set():
-                    chunk = client.recv(min(RELAY_CHUNK, remaining))
-                    if not chunk:
-                        break
-                    upstream.sendall(chunk)
-                    remaining -= len(chunk)
+            if chunked:
+                self._forward_chunked(client, upstream, rest, shutdown)
+            elif length:
+                self._forward_length(client, upstream, rest, length, shutdown)
             relay_response(upstream, client, self.timeout, shutdown)
         finally:
             try:
@@ -505,36 +850,100 @@ class ProxyServer:
             except OSError:
                 pass
 
+    def _forward_length(self, client: socket.socket, upstream: socket.socket,
+                        rest: bytes, length: int,
+                        shutdown: threading.Event) -> None:
+        remaining = length
+        if rest:
+            piece = rest[:remaining]
+            upstream.sendall(piece)
+            remaining -= len(piece)
+        while remaining > 0 and not shutdown.is_set():
+            chunk = client.recv(min(RELAY_CHUNK, remaining))
+            if not chunk:
+                break
+            upstream.sendall(chunk)
+            remaining -= len(chunk)
+
+    def _forward_chunked(self, client: socket.socket, upstream: socket.socket,
+                         rest: bytes, shutdown: threading.Event) -> None:
+        """Forward chunked request bytes as-is until the terminal chunk.
+
+        The body is not decoded; the tracker only detects its end. The already
+        buffered ``rest`` after the headers goes first, then bounded recv
+        chunks, with a hard total cap shared with Content-Length bodies.
+        """
+        tracker = ChunkedTracker()
+        total = 0
+
+        def forward(data: bytes) -> bool:
+            nonlocal total
+            total += len(data)
+            if total > MAX_BODY_BYTES:
+                raise ValueError("chunked body exceeds %d bytes" % MAX_BODY_BYTES)
+            upstream.sendall(data)
+            return tracker.feed(data)
+
+        if rest and forward(rest):
+            return
+        while not shutdown.is_set():
+            chunk = client.recv(RELAY_CHUNK)
+            if not chunk:
+                raise ValueError("client closed before the terminal chunk")
+            if forward(chunk):
+                return
+
+
+def _shutdown_write(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
 
 def relay_tunnel(client: socket.socket, upstream: socket.socket, timeout: float,
                  shutdown: threading.Event) -> None:
-    """Bidirectional relay bounded by idle timeout and the shutdown event."""
+    """Bidirectional relay with half-close support.
+
+    EOF from one side shuts down the write half of the other side and keeps
+    relaying the opposite direction until it also ends, then both sockets are
+    left to the caller to close. Idle time is bounded by ``timeout``.
+    """
     sockets = [client, upstream]
+    readable = {client: True, upstream: True}
     last_activity = time.monotonic()
     while not shutdown.is_set():
+        active = [sock for sock in sockets if readable[sock]]
+        if not active:
+            break
         if time.monotonic() - last_activity > timeout:
-            return
+            break
         try:
-            readable, _, _ = select.select(sockets, [], [], ACCEPT_TIMEOUT)
+            ready, _, _ = select.select(active, [], [], ACCEPT_TIMEOUT)
         except OSError:
-            return
-        if not readable:
+            break
+        if not ready:
             continue
-        for source in readable:
+        for source in ready:
             destination = upstream if source is client else client
             try:
                 chunk = source.recv(RELAY_CHUNK)
             except socket.timeout:
                 continue
             except OSError:
-                return
+                readable[source] = False
+                _shutdown_write(destination)
+                continue
             if not chunk:
-                return
+                readable[source] = False
+                _shutdown_write(destination)
+                continue
             last_activity = time.monotonic()
             try:
                 destination.sendall(chunk)
             except OSError:
-                return
+                readable[source] = False
+                _shutdown_write(destination)
 
 
 def relay_response(upstream: socket.socket, client: socket.socket, timeout: float,
@@ -567,6 +976,12 @@ def parse_args(argv=None):
     ap.add_argument("--watch-interval", type=float, default=WATCH_POLL_DEFAULT)
     ap.add_argument("--startup-grace", type=float, default=STARTUP_GRACE_DEFAULT)
     ap.add_argument("--no-watch", action="store_true")
+    ap.add_argument(
+        "--allow-private-targets",
+        action="store_true",
+        help="TEST ONLY: skip the resolved-IP SSRF guard (loopback/private "
+             "targets become reachable); never pass this in production",
+    )
     return ap.parse_args(argv)
 
 
@@ -579,6 +994,11 @@ def main(argv=None) -> int:
         return 1
 
     logger = Logger(args.log)
+    if args.allow_private_targets:
+        logger.log(
+            "WARNING allow-private-targets set: loopback/private/link-local "
+            "targets are NOT blocked; test only, never use in production"
+        )
     shutdown = threading.Event()
     watch = None
     if not args.no_watch and (args.watch_pid or args.watch_blitz):
@@ -588,7 +1008,8 @@ def main(argv=None) -> int:
 
     try:
         server = ProxyServer(
-            domain_filter, logger, port=args.port, timeout=args.timeout
+            domain_filter, logger, port=args.port, timeout=args.timeout,
+            allow_private_targets=args.allow_private_targets,
         )
     except OSError as exc:
         logger.log("ERROR cannot bind %s:%s: %s" % (LOOPBACK, args.port, exc))

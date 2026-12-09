@@ -7,6 +7,8 @@ DNS or TCP work. No Blitz process is launched.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import re
 import socket
@@ -79,6 +81,7 @@ class OriginServer:
     def __init__(self, mode: str = "http", body: bytes = b"origin-body"):
         self.mode = mode
         self.body = body
+        self.last_request = b""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -120,6 +123,37 @@ class OriginServer:
             if data:
                 conn.sendall(b"ECHO:" + data)
             return
+        if self.mode == "halfclose":
+            data = b""
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    return
+                if not chunk:
+                    break
+                data += chunk
+            conn.sendall(b"REPLIED:" + data)
+            return
+        if self.mode == "chunked-echo":
+            data = b""
+            while b"0\r\n\r\n" not in data:
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 65536:
+                    break
+            self.last_request = data
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            return
         data = b""
         while b"\r\n\r\n" not in data:
             chunk = conn.recv(4096)
@@ -128,6 +162,7 @@ class OriginServer:
             data += chunk
             if len(data) > 65536:
                 break
+        self.last_request = data
         response = (
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/plain\r\n"
@@ -204,6 +239,49 @@ class ProxyProcess:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+
+
+class InProcessProxy:
+    """Run ProxyServer in-process so tests can inject a resolver seam."""
+
+    def __init__(self, tempdir: str, domains_text: str, resolver=None,
+                 allow_private: bool = False, timeout: float = 2.0):
+        workdir = tempfile.mkdtemp(dir=tempdir)
+        self.log = os.path.join(workdir, "inproc.log")
+        domains_path = os.path.join(workdir, "domains.txt")
+        with open(domains_path, "w", encoding="utf-8") as fh:
+            fh.write(domains_text)
+        self.logger = local_proxy.Logger(self.log)
+        domain_filter = local_proxy.DomainFilter.from_file(domains_path)
+        self.server = local_proxy.ProxyServer(
+            domain_filter, self.logger, port=0, timeout=timeout,
+            resolver=resolver, allow_private_targets=allow_private,
+        )
+        self.port = self.server.port
+        self.shutdown = threading.Event()
+        self.thread = threading.Thread(
+            target=self.server.serve, args=(self.shutdown, 0.0), daemon=True
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.shutdown.set()
+        self.server.close()
+        self.thread.join(timeout=3)
+        self.logger.close()
+
+
+def resolver_to(*ips):
+    """Fake resolver: map any name to the given IPs as (family, ip) pairs."""
+    def resolve(host, port, timeout):
+        return [(socket.AF_INET, ip) for ip in ips]
+    return resolve
+
+
+def resolver_failing(message="fake dns failure"):
+    def resolve(host, port, timeout):
+        raise local_proxy.TargetResolutionError(message)
+    return resolve
 
 
 class FilterPredicateTests(unittest.TestCase):
@@ -324,7 +402,7 @@ class ProxyIntegrationTests(unittest.TestCase):
 
     def test_allowed_connect_tunnel_relays_banner(self):
         origin = self._start_origin(mode="tunnel")
-        proxy = self._start_proxy()
+        proxy = self._start_proxy(["--allow-private-targets", "--no-watch"])
         sock = _connect(proxy.port)
         try:
             sock.sendall(
@@ -344,7 +422,7 @@ class ProxyIntegrationTests(unittest.TestCase):
 
     def test_allowed_http_absolute_form(self):
         origin = self._start_origin(mode="http")
-        proxy = self._start_proxy()
+        proxy = self._start_proxy(["--allow-private-targets", "--no-watch"])
         sock = _connect(proxy.port)
         try:
             sock.sendall(
@@ -389,6 +467,470 @@ class ProxyIntegrationTests(unittest.TestCase):
             sock.close()
         self.assertIn(b"403", response)
         _wait_for_log(proxy.log, "BLOCK HTTP doubleclick.net")
+
+
+class LoaderToleranceTests(unittest.TestCase):
+    def test_from_file_accepts_ip_literal_public_suffix_and_junk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "domains.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "# comment\n"
+                    "\n"
+                    "  127.0.0.1  \n"
+                    "com\n"
+                    "  EXAMPLE.COM.  \n"
+                    "doubleclick.net\n"
+                )
+            domain_filter = local_proxy.DomainFilter.from_file(path)
+        self.assertTrue(domain_filter.is_blocked("127.0.0.1"))
+        self.assertIn("com", domain_filter.domains)
+        self.assertTrue(domain_filter.is_blocked("example.com"))
+        self.assertTrue(domain_filter.is_blocked("ads.doubleclick.net"))
+
+
+class SSRFDecisionTests(unittest.TestCase):
+    def test_loopback_private_link_local_multicast_reserved_unspecified(self):
+        for ip in ("127.0.0.1", "127.1.2.3", "10.0.0.1", "172.16.5.4",
+                   "192.168.1.10", "169.254.1.1", "224.0.0.1", "240.0.0.1",
+                   "0.0.0.0", "::1", "fe80::1", "fd00::1", "ff02::1", "::"):
+            self.assertIsNotNone(local_proxy.first_blocked_ip([ip]), ip)
+
+    def test_ipv4_mapped_ipv6_loopback_blocked(self):
+        self.assertIsNotNone(local_proxy.first_blocked_ip(["::ffff:127.0.0.1"]))
+
+    def test_public_addresses_allowed(self):
+        self.assertIsNone(local_proxy.first_blocked_ip(["93.184.216.34"]))
+        self.assertIsNone(local_proxy.first_blocked_ip(["8.8.8.8"]))
+        self.assertIsNone(
+            local_proxy.first_blocked_ip(["2001:4860:4860::8888"])
+        )
+
+    def test_mixed_list_blocks_on_any_bad_address(self):
+        self.assertEqual(
+            local_proxy.first_blocked_ip(["93.184.216.34", "127.0.0.1"]),
+            "127.0.0.1",
+        )
+
+    def test_unparseable_fails_closed(self):
+        self.assertEqual(local_proxy.first_blocked_ip(["not-an-ip"]), "not-an-ip")
+
+    def test_ip_literal_skips_resolver(self):
+        def exploding(host, port, timeout):
+            raise AssertionError("resolver must not run for IP literals")
+
+        self.assertEqual(
+            local_proxy.resolve_target_ips("127.0.0.1", 80, 1.0, exploding),
+            ["127.0.0.1"],
+        )
+
+    def test_rebound_name_to_loopback_is_blocked(self):
+        with self.assertRaises(local_proxy.BlockedTargetError) as caught:
+            local_proxy.validated_target_ips(
+                "rebind.example", 443, 1.0, resolver_to("127.0.0.1")
+            )
+        self.assertEqual(caught.exception.ip, "127.0.0.1")
+
+    def test_allowlisted_name_still_goes_through_ip_check(self):
+        # The filter's allowlist only affects the name decision; this function
+        # is the second gate and must block a rebound allowlisted name.
+        domain_filter = local_proxy.DomainFilter(["doubleclick.net"])
+        self.assertFalse(domain_filter.is_blocked("blitz.gg"))
+        with self.assertRaises(local_proxy.BlockedTargetError):
+            local_proxy.validated_target_ips(
+                "blitz.gg", 443, 1.0, resolver_to("127.0.0.1")
+            )
+
+    def test_public_resolution_passes_validation(self):
+        self.assertEqual(
+            local_proxy.validated_target_ips(
+                "example.org", 443, 1.0, resolver_to("93.184.216.34")
+            ),
+            ["93.184.216.34"],
+        )
+
+    def test_empty_resolution_is_a_dns_error(self):
+        with self.assertRaises(local_proxy.TargetResolutionError):
+            local_proxy.validated_target_ips(
+                "empty.example", 443, 1.0, resolver_to()
+            )
+
+    def test_allow_private_flag_skips_ip_check_for_tests(self):
+        self.assertEqual(
+            local_proxy.validated_target_ips(
+                "127.0.0.1", 80, 1.0, allow_private=True
+            ),
+            ["127.0.0.1"],
+        )
+
+
+class RequestFramingTests(unittest.TestCase):
+    def test_content_length_absent_is_zero(self):
+        self.assertEqual(local_proxy.content_length([]), 0)
+
+    def test_content_length_valid(self):
+        self.assertEqual(
+            local_proxy.content_length([("Content-Length", "42")]), 42
+        )
+
+    def test_duplicate_content_length_rejected(self):
+        with self.assertRaises(ValueError):
+            local_proxy.content_length(
+                [("Content-Length", "1"), ("content-length", "2")]
+            )
+
+    def test_non_numeric_content_length_rejected(self):
+        with self.assertRaises(ValueError):
+            local_proxy.content_length([("Content-Length", "abc")])
+
+    def test_negative_content_length_rejected(self):
+        with self.assertRaises(ValueError):
+            local_proxy.content_length([("Content-Length", "-5")])
+
+    def test_transfer_encoding_detection(self):
+        self.assertTrue(
+            local_proxy.body_is_chunked([("Transfer-Encoding", "gzip, chunked")])
+        )
+        self.assertFalse(
+            local_proxy.body_is_chunked([("Transfer-Encoding", "gzip")])
+        )
+
+
+class ChunkedTrackerTests(unittest.TestCase):
+    def test_split_chunks_and_trailers(self):
+        tracker = local_proxy.ChunkedTracker()
+        for piece in (b"4\r\nWi", b"ki\r\n5\r\npedia\r\n0\r\n",
+                      b"X-Trailer: yes\r\n\r\n"):
+            done = tracker.feed(piece)
+        self.assertTrue(done)
+
+    def test_incomplete_returns_false(self):
+        tracker = local_proxy.ChunkedTracker()
+        self.assertFalse(tracker.feed(b"4\r\nWiki\r\n"))
+        self.assertFalse(tracker.feed(b"5\r\npedia\r\n"))
+
+    def test_invalid_chunk_size_raises(self):
+        tracker = local_proxy.ChunkedTracker()
+        with self.assertRaises(ValueError):
+            tracker.feed(b"zz\r\n")
+
+
+class QueueSocket:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.timeouts = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class ScriptedClock:
+    def __init__(self, values):
+        self.values = list(values)
+        self.last = values[-1] if values else 0.0
+
+    def __call__(self):
+        if self.values:
+            self.last = self.values.pop(0)
+        return self.last
+
+
+class HeaderDeadlineTests(unittest.TestCase):
+    def test_no_deadline_reads_full_header(self):
+        sock = QueueSocket([b"GET / HTTP/1.1\r\n", b"Host: x\r\n\r\nBODY"])
+        head, rest = local_proxy.read_header(sock)
+        self.assertIn(b"Host: x", head)
+        self.assertEqual(rest, b"BODY")
+
+    def test_drip_past_deadline_raises(self):
+        sock = QueueSocket([b"G", b"E", b"T", b" ", b"/"])
+        clock = ScriptedClock([0.0, 0.5, 1.0, 1.5, 2.0])
+        with self.assertRaises(TimeoutError):
+            local_proxy.read_header(sock, deadline=2.0, clock=clock)
+
+    def test_header_within_deadline_succeeds(self):
+        sock = QueueSocket([b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"])
+        clock = ScriptedClock([0.0])
+        head, rest = local_proxy.read_header(
+            sock, deadline=10.0, clock=clock
+        )
+        self.assertTrue(head.startswith(b"GET /"))
+        self.assertEqual(rest, b"")
+
+
+class LoggerRotationTests(unittest.TestCase):
+    def test_rotation_happens_before_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "proxy.log")
+            logger = local_proxy.Logger(path, max_bytes=200)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    for index in range(40):
+                        logger.log("line-%02d-%s" % (index, "x" * 40))
+            finally:
+                logger.close()
+            self.assertTrue(os.path.exists(path + ".1"))
+            self.assertLessEqual(os.path.getsize(path), 400)
+
+    def test_under_limit_does_not_rotate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "small.log")
+            logger = local_proxy.Logger(path, max_bytes=10000)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    logger.log("one")
+            finally:
+                logger.close()
+            self.assertFalse(os.path.exists(path + ".1"))
+
+
+class SSRFIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.origin = None
+        self.proxy = None
+        self.inproc = None
+
+    def tearDown(self):
+        if self.inproc is not None:
+            self.inproc.stop()
+        if self.proxy is not None:
+            self.proxy.stop()
+        if self.origin is not None:
+            self.origin.close()
+
+    def _start_origin(self, mode="http"):
+        self.origin = OriginServer(mode=mode)
+        return self.origin
+
+    def _domains(self, text="doubleclick.net\n"):
+        path = os.path.join(self.tmp.name, "test-domains.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def _start_proxy(self, extra_args=None):
+        self.proxy = ProxyProcess(
+            self.tmp.name, extra_args, domains=self._domains()
+        )
+        return self.proxy
+
+    def _start_inproc(self, resolver, allow_private=False):
+        self.inproc = InProcessProxy(
+            self.tmp.name, "doubleclick.net\n", resolver=resolver,
+            allow_private=allow_private,
+        )
+        return self.inproc
+
+    def test_literal_loopback_connect_blocked_without_flag(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                ("CONNECT 127.0.0.1:%d HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%d\r\n\r\n" % (origin.port, origin.port)
+                 ).encode("ascii")
+            )
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"403", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+        _wait_for_log(proxy.log, "BLOCK-IP CONNECT 127.0.0.1:%d" % origin.port)
+
+    def test_literal_loopback_http_blocked_without_flag(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                ("GET http://127.0.0.1:%d/x HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%d\r\n"
+                 "Connection: close\r\n\r\n" % (origin.port, origin.port)
+                 ).encode("ascii")
+            )
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"403", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+        _wait_for_log(proxy.log, "BLOCK-IP HTTP 127.0.0.1")
+
+    def test_rebound_allowlisted_name_blocked(self):
+        origin = self._start_origin(mode="tunnel")
+        proxy = self._start_inproc(resolver_to("127.0.0.1"))
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                ("CONNECT blitz.gg:%d HTTP/1.1\r\n"
+                 "Host: blitz.gg:%d\r\n\r\n" % (origin.port, origin.port)
+                 ).encode("ascii")
+            )
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"403", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+        _wait_for_log(proxy.log, "BLOCK-IP CONNECT blitz.gg")
+
+    def test_dns_failure_responds_502(self):
+        proxy = self._start_inproc(resolver_failing())
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                b"CONNECT example.org:443 HTTP/1.1\r\n"
+                b"Host: example.org:443\r\n\r\n"
+            )
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"502", response)
+        _wait_for_log(proxy.log, "BLOCK-DNS CONNECT example.org:443")
+
+    def test_empty_resolution_responds_502(self):
+        proxy = self._start_inproc(resolver_to())
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                b"CONNECT example.org:443 HTTP/1.1\r\n"
+                b"Host: example.org:443\r\n\r\n"
+            )
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"502", response)
+        _wait_for_log(proxy.log, "BLOCK-DNS CONNECT example.org:443")
+
+
+class ProtocolIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.origin = None
+        self.proxy = None
+
+    def tearDown(self):
+        if self.proxy is not None:
+            self.proxy.stop()
+        if self.origin is not None:
+            self.origin.close()
+
+    def _start_origin(self, mode="http"):
+        self.origin = OriginServer(mode=mode)
+        return self.origin
+
+    def _start_proxy(self):
+        self.proxy = ProxyProcess(
+            self.tmp.name, ["--allow-private-targets", "--no-watch"]
+        )
+        return self.proxy
+
+    def _send(self, proxy, payload):
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(payload)
+            return _recv_all(sock)
+        finally:
+            sock.close()
+
+    def test_duplicate_content_length_is_400_and_never_connects(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            ("POST http://127.0.0.1:%d/x HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%d\r\n"
+             "Content-Length: 0\r\n"
+             "Content-Length: 0\r\n"
+             "Connection: close\r\n\r\n" % (origin.port, origin.port)
+             ).encode("ascii"),
+        )
+        self.assertIn(b"400", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+        _wait_for_log(proxy.log, "BAD-REQUEST")
+
+    def test_invalid_content_length_is_400(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        for value in ("abc", "-5"):
+            response = self._send(
+                proxy,
+                ("POST http://127.0.0.1:%d/x HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%d\r\n"
+                 "Content-Length: %s\r\n"
+                 "Connection: close\r\n\r\n" % (origin.port, origin.port, value)
+                 ).encode("ascii"),
+            )
+            self.assertIn(b"400", response)
+        self.assertEqual(origin.accepted, 0)
+
+    def test_absolute_form_host_header_rewritten(self):
+        origin = self._start_origin(mode="http")
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            ("GET http://127.0.0.1:%d/x HTTP/1.1\r\n"
+             "Host: evil.example\r\n"
+             "Connection: close\r\n\r\n" % origin.port
+             ).encode("ascii"),
+        )
+        self.assertIn(b"200 OK", response)
+        self.assertIn(
+            ("Host: 127.0.0.1:%d\r\n" % origin.port).encode("ascii"),
+            origin.last_request,
+        )
+        self.assertNotIn(b"evil.example", origin.last_request)
+
+    def test_chunked_request_body_forwarded_raw(self):
+        origin = self._start_origin(mode="chunked-echo")
+        proxy = self._start_proxy()
+        sock = _connect(proxy.port)
+        try:
+            head = (
+                "POST http://127.0.0.1:%d/upload HTTP/1.1\r\n"
+                "Host: 127.0.0.1:%d\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n" % (origin.port, origin.port)
+            ).encode("ascii")
+            sock.sendall(head + b"4\r\nWi")
+            time.sleep(0.1)
+            sock.sendall(b"ki\r\n5\r\npedia\r\n")
+            time.sleep(0.1)
+            sock.sendall(b"0\r\n\r\n")
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"200 OK", response)
+        expected = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+        self.assertIn(expected, origin.last_request)
+
+    def test_half_close_relays_late_origin_reply(self):
+        origin = self._start_origin(mode="halfclose")
+        proxy = self._start_proxy()
+        sock = _connect(proxy.port)
+        try:
+            sock.sendall(
+                ("CONNECT 127.0.0.1:%d HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%d\r\n\r\n" % (origin.port, origin.port)
+                 ).encode("ascii")
+            )
+            head, _rest = _recv_until(sock, b"\r\n\r\n")
+            self.assertIn(b"200 Connection Established", head)
+            sock.sendall(b"payload")
+            sock.shutdown(socket.SHUT_WR)
+            data = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"REPLIED:payload", data)
 
 
 class WatchLifecycleTests(unittest.TestCase):
