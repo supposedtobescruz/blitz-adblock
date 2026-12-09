@@ -110,6 +110,12 @@ if ($WhatIf) {
     Write-InstallLog "[WhatIf] would generate PAC into $BuildDir (sync_pac.py, make_pac.py and make_pac.ps1 skipped)"
 }
 else {
+    # Remove any stale PAC from a previous install so the existence checks
+    # below reflect this run's generation, not leftovers.
+    if (Test-Path -LiteralPath $pacUrl) {
+        Remove-Item -LiteralPath $pacUrl -Force
+        Write-InstallLog "removed stale PAC from previous install: $pacUrl"
+    }
     if ($python) {
         Write-InstallLog "python: $python"
         try {

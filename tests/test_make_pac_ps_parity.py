@@ -88,6 +88,27 @@ class MakePacParityTests(unittest.TestCase):
                 )
             self._assert_parity(domains)
 
+    def test_ip_literal_rejected_by_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8") as fh:
+                fh.write("example.com\n127.0.0.1\n")
+            py_dir = os.path.join(tmp, "py")
+            ps_dir = os.path.join(tmp, "ps")
+            os.makedirs(py_dir)
+            os.makedirs(ps_dir)
+            py = subprocess.run(
+                [sys.executable, PY_SCRIPT, "-d", domains, "-o", py_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(py.returncode, 0, py.stdout + py.stderr)
+            ps = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", PS_SCRIPT,
+                 "-Domains", domains, "-Out", ps_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(ps.returncode, 0, ps.stdout + ps.stderr)
+
     def test_bom_domain_list_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             domains = os.path.join(tmp, "domains.txt")

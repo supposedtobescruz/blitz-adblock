@@ -52,6 +52,10 @@ function ConvertTo-Host([string]$Value) {
 function Assert-ValidHost([string]$HostName) {
     if (-not $HostName) { throw 'empty hostname' }
     if ($HostName.Length -gt 253) { throw "hostname too long: $HostName" }
+    $ipParsed = $null
+    if ([System.Net.IPAddress]::TryParse($HostName, [ref]$ipParsed)) {
+        throw "IP literal in domain list: $HostName"
+    }
     foreach ($label in $HostName.Split('.')) {
         if (-not $label) { throw "empty label in hostname: $HostName" }
         if ($label.Length -gt 63) { throw "label too long in hostname: $HostName" }

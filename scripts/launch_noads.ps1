@@ -65,6 +65,19 @@ function Show-ConfirmDialog([string]$Message, [string]$Title) {
     }
 }
 
+function Show-WarningDialog([string]$Message) {
+    if (-not $dialogEnabled) {
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [void][System.Windows.Forms.MessageBox]::Show($Message, 'BlitzNoAds', 'OK', 'Warning')
+    }
+    catch {
+        $null = $_
+    }
+}
+
 $buildDir = Join-Path $Base '..\build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $log = Join-Path $buildDir 'sync.log'
@@ -87,6 +100,14 @@ function Write-FatalError([string]$Message) {
 
 if (-not (Test-Path $Exe)) {
     Write-FatalError "Blitz.exe not found: $Exe"
+}
+
+# Escape hatch: BLITZADBLOCK_DISABLE=1 launches Blitz plainly (no PAC/proxy
+# injection here; the IFEO wrapper honors the same switch).
+if ($env:BLITZADBLOCK_DISABLE -eq '1') {
+    Write-LauncherLog 'BLITZADBLOCK_DISABLE=1: launching Blitz without proxy injection'
+    Start-Process -FilePath $Exe -ArgumentList $BlitzArgs
+    exit 0
 }
 
 function Test-LoopbackPort([int]$Port) {
@@ -158,15 +179,10 @@ function Test-PacUrl([string]$Url) {
     if ($Url -match '[\r\n"]') { return $false }
     if ($Url -match '\s') { return $false }
     if ($Url -match '[\x00-\x1f\x7f]') { return $false }
-    foreach ($prefix in @(
-            'data:application/x-ns-proxy-autoconfig,',
-            'http://127.0.0.1',
-            'https://')) {
-        if ($Url.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $true
-        }
-    }
-    return $false
+    # Generators emit only data: URLs; anything else is not ours.
+    return $Url.StartsWith(
+        'data:application/x-ns-proxy-autoconfig,',
+        [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Get-PythonMissingMessage {
@@ -286,6 +302,9 @@ if (-not $UseLocalProxy) {
         try {
             $output = & $pythonPath $sync --quiet 2>&1
             if ($LASTEXITCODE -ne 0 -or $output) { Write-LauncherLog $output }
+            if ($LASTEXITCODE -ne 0) {
+                Show-WarningDialog ('PAC sync failed (exit ' + $LASTEXITCODE + '). Blitz may launch with the previous PAC; the ad list could be outdated. Details in build\sync.log.')
+            }
         }
         catch {
             Write-LauncherLog "sync failed: $($_.Exception.Message)"
@@ -326,6 +345,10 @@ if (-not $UseLocalProxy) {
         $stalePac = $running.CreationDate -lt $pacWritten
         if ($hasPac -and -not $stalePac) {
             Write-LauncherLog "Blitz already running with PAC (pid $($running.ProcessId))"
+            if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
+                Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
+                Show-WarningDialog 'A cache clear is pending, but Blitz is already running. Restart Blitz through this launcher to apply it.'
+            }
             exit 0
         }
         $reason = if (-not $hasPac) { 'without PAC' } else { 'with an outdated PAC' }
@@ -346,6 +369,10 @@ else {
             if ($proxyMatch.Success -and
                 (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))) {
                 Write-LauncherLog "Blitz already running with local proxy (pid $($running.ProcessId))"
+                if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
+                    Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
+                    Show-WarningDialog 'A cache clear is pending, but Blitz is already running. Restart Blitz through this launcher to apply it.'
+                }
                 exit 0
             }
         }

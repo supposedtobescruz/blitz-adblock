@@ -156,6 +156,9 @@ class InstallScriptTests(unittest.TestCase):
             start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
             state_path = os.path.join(tmp, "wiring-state.json")
             version_file = os.path.join(tmp, "version.txt")
+            os.makedirs(build_dir)
+            with open(os.path.join(build_dir, "blitz-pac-url.txt"), "w", encoding="ascii") as fh:
+                fh.write("STALE")
             key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
 
             try:
@@ -189,7 +192,10 @@ class InstallScriptTests(unittest.TestCase):
                 pac_url = os.path.join(build_dir, "blitz-pac-url.txt")
                 self.assertTrue(os.path.isfile(pac_url), "PAC URL file missing")
                 with open(pac_url, encoding="ascii") as fh:
-                    self.assertGreater(len(fh.read().strip()), 0)
+                    pac_content = fh.read().strip()
+                    self.assertGreater(len(pac_content), 0)
+                    self.assertNotEqual(pac_content, "STALE")
+                    self.assertTrue(pac_content.startswith("data:"))
                 # python-path.txt proves the Python generator was used; the
                 # make_pac.ps1 fallback leaves it absent.
                 self.assertTrue(
