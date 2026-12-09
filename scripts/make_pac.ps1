@@ -217,7 +217,21 @@ foreach ($name in $outputs.Keys) {
     $text = $outputs[$name]
     $path = Join-Path $Out $name
     $onDisk = $text.Replace("`n", $newline)
-    [System.IO.File]::WriteAllText($path, $onDisk, $utf8NoBom)
+    # Atomic: write a unique temp file next to the target, then rename over it.
+    # A launcher reading at the same time sees the old complete file or the new
+    # complete file, never a truncated one. Move-Item leaves no temp behind.
+    $tempPath = Join-Path $Out ('.' + $name + '.' + $PID + '.' +
+        [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [System.IO.File]::WriteAllText($tempPath, $onDisk, $utf8NoBom)
+        Move-Item -LiteralPath $tempPath -Destination $path -Force
+    }
+    catch {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
     Write-Output ('{0,-18} {1,6} bytes' -f $name, $text.Length)
 }
 

@@ -134,6 +134,50 @@ class MainIntegrationTests(unittest.TestCase):
         with open(pac, encoding="ascii") as fh:
             self.assertEqual(fh.read(), "SENTINEL")
 
+    def _expected_url(self) -> str:
+        domains = sync_pac.load_domains(self.domains)
+        return sync_pac.data_url(sync_pac.compact_pac(domains))
+
+    def test_truncated_pac_url_with_matching_state_regenerates(self):
+        # Regression: an interrupted write used to leave an empty
+        # blitz-pac-url.txt behind, and the version+digest short-circuit then
+        # considered the build "up to date" forever, launching Blitz with an
+        # empty --proxy-pac-url value.
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        url_path = os.path.join(self.out, "blitz-pac-url.txt")
+        with open(url_path, "w", encoding="ascii") as fh:
+            fh.write("")
+        self.assertEqual(self._run(), 0)
+        with open(url_path, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), self._expected_url())
+
+    def test_corrupted_pac_url_content_regenerates(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        url_path = os.path.join(self.out, "blitz-pac-url.txt")
+        with open(url_path, "w", encoding="ascii") as fh:
+            fh.write("data:application/x-ns-proxy-autoconfig,STALE")
+        self.assertEqual(self._run(), 0)
+        with open(url_path, encoding="ascii") as fh:
+            self.assertEqual(fh.read(), self._expected_url())
+
+    def test_empty_pac_body_regenerates(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        mini = os.path.join(self.out, "blitz-min.pac")
+        with open(mini, "w", encoding="ascii"):
+            pass
+        self.assertEqual(self._run(), 0)
+        self.assertGreater(os.path.getsize(mini), 0)
+
+    def test_regeneration_leaves_no_temp_files(self):
+        build_asar(self.asar, "1.2.3")
+        self.assertEqual(self._run(), 0)
+        self.assertEqual(self._run("--force"), 0)
+        leftovers = [n for n in os.listdir(self.out) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
     def test_version_change_regenerates_and_marks_cache_clear(self):
         build_asar(self.asar, "1.2.3")
         self.assertEqual(self._run(), 0)

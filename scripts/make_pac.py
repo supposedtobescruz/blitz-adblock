@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import urllib.parse
+import uuid
 
 BLOCK_PROXY = "PROXY 127.0.0.1:10009"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -224,6 +225,34 @@ def data_url(pac: str) -> str:
     )
 
 
+def atomic_write_text(path: str, text: str, encoding: str = "ascii") -> None:
+    """Write text via a unique temp file next to its target, then os.replace.
+
+    A launch racing this write sees either the old complete file or the new
+    complete file, never a half-written PAC or data: URL. The temp name includes
+    the pid and a random token so two concurrent generators cannot collide, and
+    it is removed again when the write or the replace fails.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    temp = os.path.join(
+        directory,
+        ".%s.%d.%s.tmp" % (os.path.basename(path), os.getpid(), uuid.uuid4().hex),
+    )
+    try:
+        with open(temp, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -251,9 +280,7 @@ def main() -> int:
         "blitz-pac-url.txt": url,
     }
     for name, text in targets.items():
-        path = os.path.join(args.out, name)
-        with open(path, "w", encoding="ascii") as fh:
-            fh.write(text)
+        atomic_write_text(os.path.join(args.out, name), text, "ascii")
         print("%-18s %6d bytes" % (name, len(text)))
 
     print("domains=%d bases=%d" % (len(domains), len(base_domains(domains))))

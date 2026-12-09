@@ -49,12 +49,6 @@ function Show-FatalDialog([string]$Message) {
     }
 }
 
-if (-not (Test-Path $Exe)) {
-    Write-Error "Blitz.exe not found: $Exe"
-    Show-FatalDialog "Blitz.exe not found: $Exe"
-    exit 1
-}
-
 $buildDir = Join-Path $Base '..\build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $log = Join-Path $buildDir 'sync.log'
@@ -66,19 +60,17 @@ function Write-LauncherLog([string]$Message) {
     "[$(Get-Date -Format 's')] $Message" | Add-Content -Path $log -Encoding UTF8
 }
 
-function Get-FreeLoopbackPort {
-    $listener = $null
-    try {
-        $listener = New-Object -TypeName System.Net.Sockets.TcpListener `
-            -ArgumentList ([System.Net.IPAddress]::Loopback), 0
-        $listener.Start()
-        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-    }
-    finally {
-        if ($listener) {
-            try { $listener.Stop() } catch { $null = $_ }
-        }
-    }
+# Fatal exit: log first, then show the dialog, then terminate. A terminating
+# Write-Error here used to abort before the dialog could appear (the default
+# ErrorActionPreference is Stop), so the user only saw a window that closed.
+function Write-FatalError([string]$Message) {
+    Write-LauncherLog $Message
+    Show-FatalDialog $Message
+    exit 1
+}
+
+if (-not (Test-Path $Exe)) {
+    Write-FatalError "Blitz.exe not found: $Exe"
 }
 
 function Test-LoopbackPort([int]$Port) {
@@ -97,7 +89,47 @@ function Test-LoopbackPort([int]$Port) {
 }
 
 function ConvertTo-QuotedArgument([string]$Value) {
-    return '"' + ($Value -replace '"', '\"') + '"'
+    # Quote for CreateProcess/CommandLineToArgvW: backslashes are literal unless
+    # they precede a quote or the closing quote, where they must be doubled.
+    # This is what keeps a path ending in '\' (or one containing '"') intact.
+    if ($null -eq $Value) { $Value = '' }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]92) {
+            $backslashes++
+        }
+        elseif ($ch -eq [char]34) {
+            [void]$builder.Append('\' * (2 * $backslashes + 1))
+            [void]$builder.Append('"')
+            $backslashes = 0
+        }
+        else {
+            if ($backslashes -gt 0) {
+                [void]$builder.Append('\' * $backslashes)
+                $backslashes = 0
+            }
+            [void]$builder.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$builder.Append('\' * (2 * $backslashes))
+    }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Test-CommandLineHasProxySwitch([string]$CommandLine, [string]$SwitchName) {
+    # True only for --name=<non-empty value>: a bare switch, --name=, --name="",
+    # or a longer --name-suffix switch must not be mistaken for the real one.
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or
+        [string]::IsNullOrWhiteSpace($SwitchName)) {
+        return $false
+    }
+    $pattern = '--' + [regex]::Escape($SwitchName) + '=(?:"[^"]+"|[^\s"]+)'
+    return [regex]::IsMatch($CommandLine, $pattern,
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 
 function Get-PythonMissingMessage {
@@ -116,6 +148,27 @@ function Get-BlitzMainProcess {
         Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
         Sort-Object CreationDate |
         Select-Object -First 1
+}
+
+function Close-BlitzMainProcess($Process) {
+    if (-not $Process) { return }
+    & taskkill /F /T /PID $Process.ProcessId 2>$null | Out-Null
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Get-Process Blitz -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    try {
+        $remaining = Get-BlitzMainProcess
+    }
+    catch {
+        # Unknown is not success: log it and continue with the launch attempt.
+        Write-LauncherLog "WARNING: could not verify Blitz termination: $($_.Exception.Message)"
+        return
+    }
+    if ($remaining) {
+        Write-FatalError ("could not stop running Blitz (pid " + $remaining.ProcessId +
+            '); close it manually and rerun')
+    }
 }
 
 . (Join-Path $Base 'python_resolve.ps1')
@@ -144,16 +197,10 @@ if (-not $UseLocalProxy) {
     }
     if (-not (Test-Path $pacUrlFile)) {
         if (-not $pythonPath) {
-            $message = 'No PAC files found and Python 3 is missing, so they ' +
-                'cannot be generated. ' + (Get-PythonMissingMessage)
-            Write-LauncherLog $message
-            Write-Error $message
-            Show-FatalDialog $message
-            exit 1
+            Write-FatalError ('No PAC files found and Python 3 is missing, so they ' +
+                'cannot be generated. ' + (Get-PythonMissingMessage))
         }
-        Write-Error "PAC URL missing: $pacUrlFile (run make_pac.py first)"
-        Show-FatalDialog "PAC URL missing: $pacUrlFile (run make_pac.py first)"
-        exit 1
+        Write-FatalError "PAC URL missing: $pacUrlFile (run make_pac.py first)"
     }
     if (-not $pythonPath) {
         Write-LauncherLog ('WARNING: using an existing PAC that may be stale; ' +
@@ -167,7 +214,7 @@ if (-not $UseLocalProxy) {
     # --- make sure the running instance actually uses the PAC -------------
     $running = Get-BlitzMainProcess
     if ($running) {
-        $hasPac = $running.CommandLine -match '--proxy-pac-url'
+        $hasPac = Test-CommandLineHasProxySwitch $running.CommandLine 'proxy-pac-url'
         $stalePac = $running.CreationDate -lt $pacWritten
         if ($hasPac -and -not $stalePac) {
             Write-LauncherLog "Blitz already running with PAC (pid $($running.ProcessId))"
@@ -175,11 +222,7 @@ if (-not $UseLocalProxy) {
         }
         $reason = if (-not $hasPac) { 'without PAC' } else { 'with an outdated PAC' }
         Write-LauncherLog "restarting Blitz (pid $($running.ProcessId)) $reason"
-        & taskkill /F /T /PID $running.ProcessId 2>$null | Out-Null
-        for ($i = 0; $i -lt 30; $i++) {
-            if (-not (Get-Process Blitz -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 500
-        }
+        Close-BlitzMainProcess $running
     }
 }
 else {
@@ -188,19 +231,18 @@ else {
     # Blitz is already fail-closed, so restart both.
     $running = Get-BlitzMainProcess
     if ($running) {
-        $proxyMatch = [regex]::Match(
-            $running.CommandLine, '--proxy-server=127\.0\.0\.1:(\d+)')
-        if ($proxyMatch.Success -and
-            (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))) {
-            Write-LauncherLog "Blitz already running with local proxy (pid $($running.ProcessId))"
-            exit 0
+        if (Test-CommandLineHasProxySwitch $running.CommandLine 'proxy-server') {
+            $proxyMatch = [regex]::Match(
+                $running.CommandLine, '--proxy-server=127\.0\.0\.1:(\d+)',
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($proxyMatch.Success -and
+                (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))) {
+                Write-LauncherLog "Blitz already running with local proxy (pid $($running.ProcessId))"
+                exit 0
+            }
         }
         Write-LauncherLog "restarting Blitz (pid $($running.ProcessId)) without a live local proxy"
-        & taskkill /F /T /PID $running.ProcessId 2>$null | Out-Null
-        for ($i = 0; $i -lt 30; $i++) {
-            if (-not (Get-Process Blitz -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 500
-        }
+        Close-BlitzMainProcess $running
     }
 }
 
@@ -235,22 +277,19 @@ if ($UseLocalProxy) {
     # has no network path, so starting it would only produce a broken window.
     $proxyScript = Join-Path $Base 'local_proxy.py'
     if (-not (Test-Path $proxyScript)) {
-        Write-Error "local proxy script missing: $proxyScript"
-        exit 1
+        Write-FatalError "local proxy script missing: $proxyScript"
     }
     if (-not $pythonPath) {
-        Write-Error ('Python 3 is required for local proxy mode. ' + (Get-PythonMissingMessage))
-        exit 1
+        Write-FatalError ('Python 3 is required for local proxy mode. ' + (Get-PythonMissingMessage))
     }
 
     $proxyPort = $ProxyPort
-    if ($proxyPort -eq 0) {
-        $proxyPort = Get-FreeLoopbackPort
+    if ($proxyPort -ne 0 -and ($proxyPort -lt 1 -or $proxyPort -gt 65535)) {
+        Write-FatalError "ProxyPort must be 0 or 1-65535: $proxyPort"
     }
-    elseif ($proxyPort -lt 1 -or $proxyPort -gt 65535) {
-        Write-Error "ProxyPort must be 0 or 1-65535: $proxyPort"
-        exit 1
-    }
+    # 0 lets the proxy bind an ephemeral port and report it on stdout. Probing a
+    # free port here and passing it on would leave a TOCTOU window: another
+    # process can take the port before the proxy binds it.
     $proxyLog = Join-Path $buildDir 'local-proxy.log'
     $proxyOut = Join-Path $buildDir 'local-proxy.out'
     $proxyErr = Join-Path $buildDir 'local-proxy.err'
@@ -269,28 +308,54 @@ if ($UseLocalProxy) {
         -RedirectStandardOutput $proxyOut `
         -RedirectStandardError $proxyErr `
         -PassThru
-    Write-LauncherLog "starting local proxy on 127.0.0.1:$proxyPort (pid $($proxyProc.Id))"
-
-    $listening = $false
-    for ($i = 0; $i -lt 10; $i++) {
-        if ($proxyProc.HasExited) { break }
-        if (Test-LoopbackPort $proxyPort) { $listening = $true; break }
-        Start-Sleep -Milliseconds 500
+    if ($proxyPort -eq 0) {
+        Write-LauncherLog "starting local proxy on an ephemeral loopback port (pid $($proxyProc.Id))"
     }
-    if (-not $listening) {
-        Write-LauncherLog "local proxy failed to listen on 127.0.0.1:$proxyPort"
+    else {
+        Write-LauncherLog "starting local proxy on 127.0.0.1:$proxyPort (pid $($proxyProc.Id))"
+    }
+
+    $listenPort = 0
+    if ($proxyPort -eq 0) {
+        # Read the "PORT <n>" line the proxy flushes once it is listening.
+        for ($i = 0; $i -lt 40; $i++) {
+            if ($proxyProc.HasExited) { break }
+            if (Test-Path -LiteralPath $proxyOut) {
+                $text = Get-Content -LiteralPath $proxyOut -Raw -ErrorAction SilentlyContinue
+                if ($text -match '(?m)^PORT (\d+)\s*$') {
+                    $listenPort = [int]$Matches[1]
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($listenPort -le 0 -or $proxyProc.HasExited) {
+            $listenPort = 0
+        }
+    }
+    else {
+        $listening = $false
+        for ($i = 0; $i -lt 10; $i++) {
+            if ($proxyProc.HasExited) { break }
+            if (Test-LoopbackPort $proxyPort) { $listening = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ($listening -and -not $proxyProc.HasExited) {
+            $listenPort = $proxyPort
+        }
+    }
+    if ($listenPort -le 0) {
+        $where = if ($proxyPort -eq 0) { 'an ephemeral loopback port' } else { "127.0.0.1:$proxyPort" }
         if (-not $proxyProc.HasExited) {
             try { Stop-Process -Id $proxyProc.Id -Force } catch { $null = $_ }
         }
-        Write-Error "local proxy failed to listen on 127.0.0.1:$proxyPort; Blitz not started"
-        Show-FatalDialog "local proxy failed to listen on 127.0.0.1:$proxyPort; Blitz not started"
-        exit 1
+        Write-FatalError "local proxy failed to listen on $where; Blitz not started"
     }
 
-    $arguments = '--proxy-server=127.0.0.1:' + $proxyPort + ' --disable-quic'
+    $arguments = '--proxy-server=127.0.0.1:' + $listenPort + ' --disable-quic'
     if ($BlitzArgs) { $arguments += ' ' + $BlitzArgs }
     Start-Process -FilePath $Exe -ArgumentList $arguments
-    Write-LauncherLog "launched Blitz with local proxy on 127.0.0.1:$proxyPort"
+    Write-LauncherLog "launched Blitz with local proxy on 127.0.0.1:$listenPort"
     # No watch_update.py here: its update relaunch path rebuilds and applies a
     # PAC. Proxy-mode users relaunch through this script after an update.
     return
@@ -313,8 +378,11 @@ Write-LauncherLog 'launched Blitz with PAC'
 if (-not $NoWatch) {
     $watch = Join-Path $Base 'watch_update.py'
     if ((Test-Path $watch) -and $pythonPath) {
-        $watchArgs = @($watch, '--since-bytes', $logSize)
-        if (-not $NoSessionWatch) { $watchArgs += '--session' }
+        # Pass one pre-quoted argument string: Start-Process joins an array with
+        # its own rules, which corrupts paths containing spaces or ending in '\'.
+        $watchArgs = (ConvertTo-QuotedArgument $watch) +
+            ' --since-bytes ' + $logSize
+        if (-not $NoSessionWatch) { $watchArgs += ' --session' }
         Start-Process -FilePath $pythonPath `
             -ArgumentList $watchArgs `
             -WindowStyle Hidden

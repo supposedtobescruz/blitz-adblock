@@ -29,7 +29,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from make_pac import compact_pac, data_url, full_pac, load_domains  # noqa: E402
+from make_pac import (  # noqa: E402
+    atomic_write_text,
+    compact_pac,
+    data_url,
+    full_pac,
+    load_domains,
+)
 
 def default_asar_path() -> str:
     """Resolve the installed app.asar from LOCALAPPDATA at call time."""
@@ -64,6 +70,32 @@ def blitz_version(asar_path: str) -> str:
 def file_digest(path: str) -> str:
     with open(path, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()
+
+
+def artifacts_match(out_dir: str, expected_url: str) -> bool:
+    """True when the existing PAC artifacts still hold the expected content.
+
+    Existence alone is not enough: a truncated or empty blitz-pac-url.txt (from
+    an interrupted write, a crashed editor or a disk hiccup) would otherwise be
+    treated as up to date forever. The PAC bodies only need to be non-empty; the
+    data: URL is the value that is actually passed to Blitz and is compared byte
+    for byte against the URL computed from the current domain list.
+    """
+    pac_path = os.path.join(out_dir, "blitz.pac")
+    mini_path = os.path.join(out_dir, "blitz-min.pac")
+    url_path = os.path.join(out_dir, "blitz-pac-url.txt")
+    for path in (pac_path, mini_path):
+        try:
+            if os.path.getsize(path) <= 0:
+                return False
+        except OSError:
+            return False
+    try:
+        with open(url_path, encoding="ascii") as fh:
+            actual = fh.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return actual == expected_url.strip()
 
 
 def main() -> int:
@@ -115,7 +147,17 @@ def main() -> int:
     artifacts = ["blitz.pac", "blitz-min.pac", "blitz-pac-url.txt"]
     missing = [a for a in artifacts if not os.path.exists(os.path.join(out_dir, a))]
 
-    if not args.force and not missing and state.get("version") == version and state.get("domains") == digest:
+    pac = full_pac(domains)
+    mini = compact_pac(domains)
+    url = data_url(mini)
+
+    if (
+        not args.force
+        and not missing
+        and state.get("version") == version
+        and state.get("domains") == digest
+        and artifacts_match(out_dir, url)
+    ):
         say("up to date: Blitz %s, %d domains" % (version, len(domains)))
         return 0
 
@@ -123,15 +165,12 @@ def main() -> int:
 
     previous_version = state.get("version")
     previous_digest = state.get("domains")
-    pac = full_pac(domains)
-    mini = compact_pac(domains)
-    url = data_url(mini)
     for name, text in zip(artifacts, (pac, mini, url)):
-        with open(os.path.join(out_dir, name), "w", encoding="ascii") as fh:
-            fh.write(text)
+        atomic_write_text(os.path.join(out_dir, name), text, "ascii")
 
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(
+    atomic_write_text(
+        state_path,
+        json.dumps(
             {
                 "version": version,
                 "domains": digest,
@@ -139,9 +178,10 @@ def main() -> int:
                 "asar": file_digest(asar),
                 "generated": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
             },
-            fh,
             indent=2,
-        )
+        ),
+        "utf-8",
+    )
 
     # Ask the launcher to clear the HTTP caches only when something the cached
     # creatives depend on changed. Missing or corrupt state (first ever regen)
@@ -161,8 +201,7 @@ def main() -> int:
     if reasons:
         marker = os.path.join(out_dir, ".cache-clear")
         try:
-            with open(marker, "w", encoding="utf-8") as fh:
-                fh.write("; ".join(reasons))
+            atomic_write_text(marker, "; ".join(reasons), "utf-8")
             print("note: %s, cache-clear marker written" % "; ".join(reasons))
         except OSError as exc:
             print("note: could not write %s: %s" % (marker, exc))
