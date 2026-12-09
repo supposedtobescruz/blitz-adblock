@@ -1,11 +1,11 @@
 # Roadmap (v0.1.0 sonrası) — yarın kodlama planı
 
-Bu doküman, araştırma/inceleme ajanlarının iki bağımsız
-araştırmasının sentezidir: (1) Blitz 3.0.36 launch-vector haritası,
+Bu doküman, iki bağımsız araştırma/inceleme ajanının
+çalışmasının sentezidir: (1) Blitz 3.0.36 launch-vector haritası,
 (2) birincil kaynaklardan zero-daemon çözüm araştırması. İlgili issue'lar:
 #12 (update bypass, ana sorun), #13 (auto-update), #14 (installer kısayol
-seçeneği), #15 (clean .exe). Kodlama worker'larla yapılacak;
-araştırma inceleme ajanlarıyla yürütüldü.
+seçeneği), #15 (clean .exe). Kodlama worker'larla, araştırma inceleme
+ajanlarıyla yürütüldü.
 
 ## Sorun (ölçülmüş)
 
