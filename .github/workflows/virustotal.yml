@@ -1,0 +1,41 @@
+name: VirusTotal Scan
+
+# Per-release VirusTotal scan (non-blocking). Runs on release publish, or
+# manually with a tag. Results are appended to the release body.
+# Requires the VT_API_KEY repository secret (free tier: 4 req/min).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to scan (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  virustotal:
+    name: VirusTotal scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve release id (manual runs)
+        id: rel
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          id=$(gh api "repos/${{ github.repository }}/releases/tags/${{ inputs.tag }}" --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Scan release assets on VirusTotal
+        continue-on-error: true
+        uses: crazy-max/ghaction-virustotal@v5
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          release_id: ${{ github.event.release.id || steps.rel.outputs.id }}
+          request_rate: 4
+          update_release_body: true
