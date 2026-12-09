@@ -1,38 +1,176 @@
-#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Removes the managed block from the Windows hosts file.
 
+.DESCRIPTION
+    Only lines inside a real managed block are removed: marker lines must start the line, so a
+    user comment that merely contains "# BEGIN BLITZ NOADS" is left alone. A BEGIN marker with
+    no END marker aborts without writing. The hosts file keeps its original encoding (UTF-8 with
+    BOM, or the system ANSI codepage) and line-ending style, and a backup is taken before any
+    write.
+
 .PARAMETER Base
-    Data directory used for the log file. Defaults to %LOCALAPPDATA%\BlitzNoAds.
+    Data directory used for the log file and backups. Defaults to %LOCALAPPDATA%\BlitzNoAds.
+
+.PARAMETER HostsPath
+    Hosts file to modify. Defaults to the system hosts file. Passing an explicit path is the
+    only supported way to run this script without elevation (used by tests with temp files).
 #>
 param(
-    [string]$Base = (Join-Path $env:LOCALAPPDATA 'BlitzNoAds')
+    [string]$Base = (Join-Path $env:LOCALAPPDATA 'BlitzNoAds'),
+    [string]$HostsPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$hostsPath = Join-Path $env:windir 'System32\drivers\etc\hosts'
-$log = Join-Path $Base 'hosts-revert.log'
+
 $begin = '# BEGIN BLITZ NOADS'
 $end = '# END BLITZ NOADS'
+$beginPattern = '^\s*# BEGIN BLITZ NOADS(\s|$)'
+$endPattern = '^\s*# END BLITZ NOADS(\s|$)'
+$defaultHostsPath = Join-Path $env:windir 'System32\drivers\etc\hosts'
+$log = Join-Path $Base 'hosts-revert.log'
 
-try {
-    New-Item -ItemType Directory -Force -Path $Base | Out-Null
+if ([string]::IsNullOrWhiteSpace($HostsPath)) {
+    $HostsPath = $defaultHostsPath
+}
 
-    $out = New-Object System.Collections.Generic.List[string]
-    $skip = $false
-    foreach ($line in (Get-Content $hostsPath -ErrorAction SilentlyContinue)) {
-        if ($line -match [regex]::Escape($begin)) { $skip = $true; continue }
-        if ($line -match [regex]::Escape($end)) { $skip = $false; continue }
-        if (-not $skip) { $out.Add($line) }
+# RunAsAdministrator was removed so tests can target a temp file. Any invocation that does not
+# pass -HostsPath explicitly means "touch the real system file" and still needs elevation.
+if (-not $PSBoundParameters.ContainsKey('HostsPath')) {
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal -ArgumentList $currentIdentity
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Administrator rights are required to modify the system hosts file. Re-run this script from an elevated PowerShell, or pass -HostsPath to target a temporary file.'
+    }
+}
+
+function Get-HostsFileData {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Hosts file not found: $Path"
     }
 
-    Set-Content -Path $hostsPath -Value $out -Encoding ASCII -Force
-    ipconfig /flushdns | Out-Null
-    "OK reverted $(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Set-Content $log -Encoding ASCII
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    if ($hasBom) {
+        $encoding = [System.Text.UTF8Encoding]::new($true)
+        $text = $encoding.GetString($bytes, 3, $bytes.Length - 3)
+    }
+    else {
+        $encoding = [System.Text.Encoding]::Default
+        $text = $encoding.GetString($bytes)
+    }
+
+    $newLine = "`r`n"
+    $firstBreak = [regex]::Match($text, "\r\n|\n|\r")
+    if ($firstBreak.Success -and $firstBreak.Value -eq "`n") {
+        $newLine = "`n"
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($text.Length -gt 0) {
+        $parts = [regex]::Split($text, "\r\n|\n|\r")
+        if ($parts.Count -ge 2 -and $parts[$parts.Count - 1] -eq '') {
+            $parts = $parts[0..($parts.Count - 2)]
+        }
+        foreach ($part in $parts) {
+            $lines.Add($part)
+        }
+    }
+
+    return [pscustomobject]@{
+        Lines    = $lines
+        Encoding = $encoding
+        NewLine  = $newLine
+    }
+}
+
+function Set-HostsFileContent {
+    param(
+        [string]$Path,
+        $Lines,
+        $Encoding,
+        [string]$NewLine
+    )
+
+    $text = [string]::Join($NewLine, [string[]]$Lines)
+    if ($Lines.Count -gt 0) {
+        $text += $NewLine
+    }
+    [System.IO.File]::WriteAllText($Path, $text, $Encoding)
+}
+
+function New-HostsBackup {
+    param(
+        [string]$Path,
+        [string]$Base
+    )
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $destination = Join-Path $Base "hosts-backup-$stamp-$suffix.txt"
+    # Copy with overwrite disabled: the guid suffix makes collisions practically impossible,
+    # and a collision should fail loudly instead of clobbering an older backup.
+    [System.IO.File]::Copy($Path, $destination, $false)
+    return $destination
+}
+
+try {
+    $hosts = Get-HostsFileData -Path $HostsPath
+
+    # Anchor markers to the start of a line; substring matches inside user comments are data.
+    $kept = New-Object System.Collections.Generic.List[string]
+    $inBlock = $false
+    $blockFound = $false
+    foreach ($line in $hosts.Lines) {
+        if (-not $inBlock -and $line -match $beginPattern) {
+            $inBlock = $true
+            $blockFound = $true
+            continue
+        }
+        if ($inBlock) {
+            if ($line -match $endPattern) {
+                $inBlock = $false
+            }
+            continue
+        }
+        $kept.Add($line)
+    }
+    if ($inBlock) {
+        throw "Managed block marker '$begin' has no matching '$end'; aborted without changing $HostsPath."
+    }
+
+    if (-not $blockFound) {
+        New-Item -ItemType Directory -Force -Path $Base | Out-Null
+        'OK no managed block found' | Set-Content -LiteralPath $log -Encoding UTF8
+        Write-Host 'no managed block found'
+        exit 0
+    }
+
+    New-Item -ItemType Directory -Force -Path $Base | Out-Null
+    $backup = New-HostsBackup -Path $HostsPath -Base $Base
+
+    Set-HostsFileContent -Path $HostsPath -Lines $kept -Encoding $hosts.Encoding -NewLine $hosts.NewLine
+
+    if ($HostsPath -eq $defaultHostsPath) {
+        ipconfig /flushdns | Out-Null
+    }
+
+    "OK reverted $(Get-Date -Format 'yyyy-MM-dd HH:mm') backup=$backup" |
+        Set-Content -LiteralPath $log -Encoding UTF8
     Write-Host 'Hosts block removed.'
 }
 catch {
-    "ERROR: $($_.Exception.Message)" | Set-Content $log -Encoding ASCII
-    Write-Error $_
+    $message = "ERROR: $($_.Exception.Message)"
+    try {
+        New-Item -ItemType Directory -Force -Path $Base | Out-Null
+        Set-Content -LiteralPath $log -Value $message -Encoding UTF8
+    }
+    catch {
+        # Logging must never mask the original failure.
+        Write-Verbose "Could not write $log : $($_.Exception.Message)"
+    }
+    Write-Error $message -ErrorAction Continue
+    exit 1
 }

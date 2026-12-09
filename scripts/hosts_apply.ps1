@@ -1,4 +1,3 @@
-#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Applies a system-wide DNS block for Blitz ad/tracker domains via the Windows hosts file.
@@ -8,54 +7,236 @@
     marker lines, then flushes the DNS cache. A timestamped backup of the hosts file is created
     next to this script's data directory.
 
+    The hosts file is read and written back with its original encoding (UTF-8 with BOM, or the
+    system ANSI codepage) and its original line-ending style, so comments and entries containing
+    non-ASCII characters survive the round trip. Marker lines are only recognised when they
+    start the line; a managed block with a BEGIN marker but no END marker aborts before any
+    write, leaving the file untouched.
+
 .PARAMETER Base
     Data directory. Defaults to %LOCALAPPDATA%\BlitzNoAds.
 
 .PARAMETER DomainsFile
     Domain list. Defaults to ..\domains.txt relative to this script.
+
+.PARAMETER HostsPath
+    Hosts file to modify. Defaults to the system hosts file. Passing an explicit path is the
+    only supported way to run this script without elevation (used by tests with temp files).
 #>
 param(
     [string]$Base = (Join-Path $env:LOCALAPPDATA 'BlitzNoAds'),
-    [string]$DomainsFile = (Join-Path $PSScriptRoot '..\domains.txt')
+    [string]$DomainsFile = (Join-Path $PSScriptRoot '..\domains.txt'),
+    [string]$HostsPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$hostsPath = Join-Path $env:windir 'System32\drivers\etc\hosts'
-$log = Join-Path $Base 'hosts-apply.log'
+
 $begin = '# BEGIN BLITZ NOADS'
 $end = '# END BLITZ NOADS'
+$beginPattern = '^\s*# BEGIN BLITZ NOADS(\s|$)'
+$endPattern = '^\s*# END BLITZ NOADS(\s|$)'
+$defaultHostsPath = Join-Path $env:windir 'System32\drivers\etc\hosts'
+$log = Join-Path $Base 'hosts-apply.log'
 
-try {
-    New-Item -ItemType Directory -Force -Path $Base | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    Copy-Item $hostsPath (Join-Path $Base "hosts-backup-$stamp.txt") -Force
+if ([string]::IsNullOrWhiteSpace($HostsPath)) {
+    $HostsPath = $defaultHostsPath
+}
 
-    $domains = Get-Content $DomainsFile | Where-Object { $_.Trim() -ne '' }
+# RunAsAdministrator was removed so tests can target a temp file. Any invocation that does not
+# pass -HostsPath explicitly means "touch the real system file" and still needs elevation.
+if (-not $PSBoundParameters.ContainsKey('HostsPath')) {
+    $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal -ArgumentList $currentIdentity
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Administrator rights are required to modify the system hosts file. Re-run this script from an elevated PowerShell, or pass -HostsPath to target a temporary file.'
+    }
+}
 
-    $out = New-Object System.Collections.Generic.List[string]
-    $skip = $false
-    foreach ($line in (Get-Content $hostsPath -ErrorAction SilentlyContinue)) {
-        if ($line -match [regex]::Escape($begin)) { $skip = $true; continue }
-        if ($line -match [regex]::Escape($end)) { $skip = $false; continue }
-        if (-not $skip) { $out.Add($line) }
+function Get-HostsFileData {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Hosts file not found: $Path"
     }
 
-    $out.Add('')
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    if ($hasBom) {
+        $encoding = [System.Text.UTF8Encoding]::new($true)
+        $text = $encoding.GetString($bytes, 3, $bytes.Length - 3)
+    }
+    else {
+        $encoding = [System.Text.Encoding]::Default
+        $text = $encoding.GetString($bytes)
+    }
+
+    $newLine = "`r`n"
+    $firstBreak = [regex]::Match($text, "\r\n|\n|\r")
+    if ($firstBreak.Success -and $firstBreak.Value -eq "`n") {
+        $newLine = "`n"
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($text.Length -gt 0) {
+        $parts = [regex]::Split($text, "\r\n|\n|\r")
+        if ($parts.Count -ge 2 -and $parts[$parts.Count - 1] -eq '') {
+            $parts = $parts[0..($parts.Count - 2)]
+        }
+        foreach ($part in $parts) {
+            $lines.Add($part)
+        }
+    }
+
+    return [pscustomobject]@{
+        Lines    = $lines
+        Encoding = $encoding
+        NewLine  = $newLine
+    }
+}
+
+function Set-HostsFileContent {
+    param(
+        [string]$Path,
+        $Lines,
+        $Encoding,
+        [string]$NewLine
+    )
+
+    $text = [string]::Join($NewLine, [string[]]$Lines)
+    if ($Lines.Count -gt 0) {
+        $text += $NewLine
+    }
+    [System.IO.File]::WriteAllText($Path, $text, $Encoding)
+}
+
+function New-HostsBackup {
+    param(
+        [string]$Path,
+        [string]$Base
+    )
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $destination = Join-Path $Base "hosts-backup-$stamp-$suffix.txt"
+    # Copy with overwrite disabled: the guid suffix makes collisions practically impossible,
+    # and a collision should fail loudly instead of clobbering an older backup.
+    [System.IO.File]::Copy($Path, $destination, $false)
+    return $destination
+}
+
+function Test-DomainEntry {
+    param([string]$Name)
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $false
+    }
+    if ($Name.Length -gt 253) {
+        return $false
+    }
+    $parsedAddress = $null
+    [void][System.Net.IPAddress]::TryParse($Name, [ref]$parsedAddress)
+    if ($null -ne $parsedAddress) {
+        return $false
+    }
+    if ($Name -ieq 'localhost') {
+        return $false
+    }
+    foreach ($label in $Name.Split('.')) {
+        if ($label.Length -eq 0 -or $label.Length -gt 63) {
+            return $false
+        }
+        if ($label -notmatch '^[a-z0-9_-]+$') {
+            return $false
+        }
+    }
+    return $true
+}
+
+try {
+    $hosts = Get-HostsFileData -Path $HostsPath
+
+    # Anchor markers to the start of a line; substring matches inside user comments are data.
+    $kept = New-Object System.Collections.Generic.List[string]
+    $inBlock = $false
+    foreach ($line in $hosts.Lines) {
+        if (-not $inBlock -and $line -match $beginPattern) {
+            $inBlock = $true
+            continue
+        }
+        if ($inBlock) {
+            if ($line -match $endPattern) {
+                $inBlock = $false
+            }
+            continue
+        }
+        $kept.Add($line)
+    }
+    if ($inBlock) {
+        throw "Managed block marker '$begin' has no matching '$end'; aborted without changing $HostsPath."
+    }
+
+    $validDomains = New-Object System.Collections.Generic.List[string]
+    $skipped = 0
+    foreach ($raw in (Get-Content -LiteralPath $DomainsFile)) {
+        $domain = $raw.Trim()
+        if ($domain -eq '' -or $domain.StartsWith('#')) {
+            continue
+        }
+        if (-not (Test-DomainEntry -Name $domain)) {
+            $skipped++
+            Write-Warning "Skipping invalid domain entry: $domain"
+            continue
+        }
+        $validDomains.Add($domain)
+    }
+
+    New-Item -ItemType Directory -Force -Path $Base | Out-Null
+    $backup = New-HostsBackup -Path $HostsPath -Base $Base
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $kept) {
+        $out.Add($line)
+    }
     $out.Add("$begin - Blitz ad/tracker block - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
-    foreach ($d in $domains) {
-        $out.Add('0.0.0.0 ' + $d)
-        $out.Add('0.0.0.0 www.' + $d)
+    foreach ($domain in $validDomains) {
+        $out.Add('0.0.0.0 ' + $domain)
+        # Legacy behaviour added a www. variant for every entry. Keep that for real
+        # multi-label names only, and never double it for entries that already start
+        # with www.
+        $labels = $domain.Split('.')
+        if ($labels.Count -ge 2 -and $labels[0] -ne 'www') {
+            $out.Add('0.0.0.0 www.' + $domain)
+        }
     }
     $out.Add($end)
 
-    Set-Content -Path $hostsPath -Value $out -Encoding ASCII -Force
-    ipconfig /flushdns | Out-Null
+    Set-HostsFileContent -Path $HostsPath -Lines $out -Encoding $hosts.Encoding -NewLine $hosts.NewLine
 
-    $count = (Select-String -Path $hostsPath -Pattern '^0\.0\.0\.0 ').Count
-    "OK $stamp entries=$count domains=$($domains.Count)" | Set-Content $log -Encoding ASCII
-    Write-Host "Blocked $($domains.Count) domains ($count hosts entries)."
+    if ($HostsPath -eq $defaultHostsPath) {
+        ipconfig /flushdns | Out-Null
+    }
+
+    $count = 0
+    foreach ($line in $out) {
+        if ($line -match '^0\.0\.0\.0\s') {
+            $count++
+        }
+    }
+    "OK $stamp entries=$count domains=$($validDomains.Count) skipped=$skipped backup=$backup" |
+        Set-Content -LiteralPath $log -Encoding UTF8
+    Write-Host "Blocked $($validDomains.Count) domains ($count hosts entries, $skipped skipped)."
 }
 catch {
-    "ERROR: $($_.Exception.Message)" | Set-Content $log -Encoding ASCII
-    Write-Error $_
+    $message = "ERROR: $($_.Exception.Message)"
+    try {
+        New-Item -ItemType Directory -Force -Path $Base | Out-Null
+        Set-Content -LiteralPath $log -Value $message -Encoding UTF8
+    }
+    catch {
+        # Logging must never mask the original failure.
+        Write-Verbose "Could not write $log : $($_.Exception.Message)"
+    }
+    Write-Error $message -ErrorAction Continue
+    exit 1
 }
