@@ -151,6 +151,35 @@ foreach ($path in @($exePath, $cleanExePath)) {
         Remove-Item -LiteralPath $path -Force
     }
 }
+# Shield icon for the Setup exe (Explorer, UAC prompt, taskbar), generated
+# from the final logo so nothing binary has to live in the repo.
+$setupIcon = Join-Path $OutDir 'setup.ico'
+try {
+    Add-Type -AssemblyName System.Drawing
+    $logoPath = Join-Path $repo 'assets\candidates\logo-4-shield-only.png'
+    $srcBitmap = New-Object System.Drawing.Bitmap $logoPath
+    $iconBitmap = New-Object System.Drawing.Bitmap 256, 256
+    $iconGraphics = [System.Drawing.Graphics]::FromImage($iconBitmap)
+    $iconGraphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $iconGraphics.DrawImage($srcBitmap, 0, 0, 256, 256)
+    $setupIconObj = [System.Drawing.Icon]::FromHandle($iconBitmap.GetHicon())
+    $iconStream = [System.IO.File]::Open($setupIcon, [System.IO.FileMode]::Create)
+    try {
+        $setupIconObj.Save($iconStream)
+    }
+    finally {
+        $iconStream.Close()
+        $setupIconObj.Dispose()
+        $iconGraphics.Dispose()
+        $iconBitmap.Dispose()
+        $srcBitmap.Dispose()
+    }
+}
+catch {
+    Write-Warning "setup.ico generation failed; continuing without an icon: $($_.Exception.Message)"
+    $setupIcon = $null
+}
+
 $arguments = @(
     '/nologo',
     '/target:exe',
@@ -158,12 +187,18 @@ $arguments = @(
     "/out:$exePath"
 )
 foreach ($reference in @(
+        'System.dll',
+        'System.Drawing.dll',
         'System.Windows.Forms.dll',
         'System.IO.Compression.dll',
         'System.IO.Compression.FileSystem.dll')) {
     $arguments += ('/reference:' + (Join-Path $frameworkDir $reference))
 }
 $arguments += "/resource:$zip,PayloadZip"
+$arguments += ('/resource:' + (Join-Path $repo 'assets\candidates\logo-4-shield-only.png') + ',BlitzLogoPng')
+if ($setupIcon) {
+    $arguments += "/win32icon:$setupIcon"
+}
 if (-not $NoManifest) {
     $arguments += "/win32manifest:$manifest"
 }
