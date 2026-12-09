@@ -882,6 +882,63 @@ class ProtocolIntegrationTests(unittest.TestCase):
             self.assertIn(b"400", response)
         self.assertEqual(origin.accepted, 0)
 
+    def test_te_plus_content_length_is_400(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            ("POST http://127.0.0.1:%d/x HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%d\r\n"
+             "Content-Length: 4\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Connection: close\r\n\r\n" % (origin.port, origin.port)
+             ).encode("ascii"),
+        )
+        self.assertIn(b"400", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+
+    def test_duplicate_host_origin_form_is_400(self):
+        origin = self._start_origin()
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            ("GET /x HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%d\r\n"
+             "Host: evil.example\r\n"
+             "Connection: close\r\n\r\n" % origin.port
+             ).encode("ascii"),
+        )
+        self.assertIn(b"400", response)
+        time.sleep(0.1)
+        self.assertEqual(origin.accepted, 0)
+
+    def test_idn_host_matches_punycode_blocklist(self):
+        filt = local_proxy.DomainFilter(["xn--exmple-cua.com"])
+        self.assertTrue(filt.is_blocked("exämple.com"))
+
+    def test_body_deadline_stops_slow_drip(self):
+        handler = object.__new__(local_proxy.ProxyServer)
+
+        class DripClient:
+            def recv(self, n):
+                time.sleep(0.02)
+                return b"x"
+
+        class Sink:
+            def __init__(self):
+                self.data = b""
+
+            def sendall(self, chunk):
+                self.data += chunk
+
+        import threading as _th
+        with self.assertRaises(TimeoutError):
+            handler._forward_length(
+                DripClient(), Sink(), b"", 100000, _th.Event(),
+                deadline=time.monotonic() + 0.15,
+            )
+
     def test_absolute_form_host_header_rewritten(self):
         origin = self._start_origin(mode="http")
         proxy = self._start_proxy()

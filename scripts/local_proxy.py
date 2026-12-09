@@ -169,6 +169,10 @@ class DomainFilter:
         host = normalize_host(host)
         if not host:
             return False
+        try:
+            host = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            return True
         if _suffix_match(host, self.allowlist):
             return False
         if _suffix_match(host, self.domains):
@@ -787,6 +791,9 @@ class ProxyServer:
                 self._send_simple(client, b"400 Bad Request", b"bad target\n")
                 return
         else:
+            if sum(1 for name, _ in headers if name.lower() == "host") > 1:
+                self._send_simple(client, b"400 Bad Request", b"duplicate Host\n")
+                return
             host_header = header_value(headers, "host")
             if not host_header:
                 self._send_simple(client, b"400 Bad Request", b"missing Host\n")
@@ -796,6 +803,8 @@ class ProxyServer:
 
         try:
             chunked = body_is_chunked(headers)
+            if chunked and any(name.lower() == "content-length" for name, _ in headers):
+                raise ValueError("both Transfer-Encoding and Content-Length present")
             length = 0 if chunked else content_length(headers)
         except ValueError as exc:
             self.logger.log("BAD-REQUEST %s" % exc)
@@ -844,10 +853,11 @@ class ProxyServer:
             forwarded.append(b"\r\n")
             upstream.sendall(b"".join(forwarded))
 
+            body_deadline = time.monotonic() + max(30.0, self.timeout * 6)
             if chunked:
-                self._forward_chunked(client, upstream, rest, shutdown)
+                self._forward_chunked(client, upstream, rest, shutdown, body_deadline)
             elif length:
-                self._forward_length(client, upstream, rest, length, shutdown)
+                self._forward_length(client, upstream, rest, length, shutdown, body_deadline)
             relay_response(upstream, client, self.timeout, shutdown)
         finally:
             try:
@@ -857,13 +867,15 @@ class ProxyServer:
 
     def _forward_length(self, client: socket.socket, upstream: socket.socket,
                         rest: bytes, length: int,
-                        shutdown: threading.Event) -> None:
+                        shutdown: threading.Event, deadline: float | None = None) -> None:
         remaining = length
         if rest:
             piece = rest[:remaining]
             upstream.sendall(piece)
             remaining -= len(piece)
         while remaining > 0 and not shutdown.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("body read deadline exceeded")
             chunk = client.recv(min(RELAY_CHUNK, remaining))
             if not chunk:
                 break
@@ -871,7 +883,8 @@ class ProxyServer:
             remaining -= len(chunk)
 
     def _forward_chunked(self, client: socket.socket, upstream: socket.socket,
-                         rest: bytes, shutdown: threading.Event) -> None:
+                         rest: bytes, shutdown: threading.Event,
+                         deadline: float | None = None) -> None:
         """Forward chunked request bytes as-is until the terminal chunk.
 
         The body is not decoded; the tracker only detects its end. The already
@@ -892,6 +905,8 @@ class ProxyServer:
         if rest and forward(rest):
             return
         while not shutdown.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError("chunked body deadline exceeded")
             chunk = client.recv(RELAY_CHUNK)
             if not chunk:
                 raise ValueError("client closed before the terminal chunk")
