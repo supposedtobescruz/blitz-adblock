@@ -1,0 +1,118 @@
+import io, json, os, sys, tempfile, unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import check_update as cu
+
+
+def fake_release(tag="v0.2.0"):
+    return {
+        "tag_name": tag,
+        "assets": [
+            {"name": "blitz-adblock-v0.2.0.zip", "browser_download_url": "https://x/z.zip", "size": 1},
+            {"name": "BlitzNoAds-Clean-0.2.0.exe", "browser_download_url": "https://x/c.exe", "size": 2},
+            {"name": "BlitzNoAds-Setup-0.2.0.exe", "browser_download_url": "https://x/s.exe", "size": 3},
+        ],
+    }
+
+
+class VersionTests(unittest.TestCase):
+    def test_parse_and_compare(self):
+        self.assertEqual(cu.parse_version("v1.2.3"), (1, 2, 3))
+        self.assertEqual(cu.parse_version("0.1.0"), (0, 1, 0))
+        self.assertEqual(cu.parse_version("v1.0.0-beta"), (1, 0, 0))
+        self.assertIsNone(cu.parse_version("vX"))
+        self.assertIsNone(cu.parse_version(""))
+        self.assertIsNone(cu.parse_version(None))
+        self.assertTrue(cu.is_newer((0, 2, 0), (0, 1, 0)))
+        self.assertFalse(cu.is_newer((0, 1, 0), (0, 1, 0)))
+        self.assertFalse(cu.is_newer((1, 0), (1, 0, 0)))  # padded equal
+        self.assertTrue(cu.is_newer((1, 0, 1), (1, 0)))
+
+
+class CurrentVersionTests(unittest.TestCase):
+    def test_version_txt_wins_over_pyproject(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "version.txt"), "w") as fh:
+                fh.write("9.9.9\n")
+            with open(os.path.join(td, "pyproject.toml"), "w") as fh:
+                fh.write('version = "0.1.0"\n')
+            self.assertEqual(cu.current_version(td), "9.9.9")
+
+    def test_pyproject_fallback_and_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "pyproject.toml"), "w") as fh:
+                fh.write('[project]\nversion = "1.2.3"\n')
+            self.assertEqual(cu.current_version(td), "1.2.3")
+            self.assertEqual(cu.current_version(os.path.join(td, "missing")), "0.0.0")
+
+
+class AssetAndCacheTests(unittest.TestCase):
+    def test_select_setup_asset(self):
+        a = cu.select_setup_asset(fake_release())
+        self.assertEqual(a["asset_name"], "BlitzNoAds-Setup-0.2.0.exe")
+        self.assertEqual(a["asset_url"], "https://x/s.exe")
+        self.assertIsNone(cu.select_setup_asset({"assets": []}))
+        self.assertIsNone(cu.select_setup_asset({}))
+
+    def test_cache_freshness(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "c.json")
+            self.assertFalse(cu.cache_fresh(p, now_ts=1000))
+            cu.write_cache(p, {"checked_at": 900})
+            self.assertTrue(cu.cache_fresh(p, now_ts=1000))
+            self.assertFalse(cu.cache_fresh(p, now_ts=900 + 90000))
+            with open(p, "w") as fh:
+                fh.write("not json")
+            self.assertFalse(cu.cache_fresh(p, now_ts=1000))
+            with open(p, "w") as fh:
+                fh.write("[1,2]")
+            self.assertFalse(cu.cache_fresh(p, now_ts=1000))
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, td, fetch, extra=None):
+        cache = os.path.join(td, "build", "update-check.json")
+        with open(os.path.join(td, "version.txt"), "w") as fh:
+            fh.write("0.1.0\n")
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cu.main(["--app-root", td, "--cache", cache] + (extra or []), fetch_fn=fetch)
+        return rc, out.getvalue(), err.getvalue(), cache
+
+    def test_newer_available_exit10_and_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+            def fetch():
+                calls.append(1)
+                return fake_release("v0.2.0")
+            rc, out, err, cache = self.run_main(td, fetch)
+            self.assertEqual(rc, 10)
+            data = json.loads(out.strip().splitlines()[-1])
+            self.assertTrue(data["update"])
+            self.assertEqual(data["asset_url"], "https://x/s.exe")
+            saved = json.load(open(cache))
+            self.assertEqual(saved["latest_tag"], "v0.2.0")
+            self.assertEqual(saved["current"], "0.1.0")
+            # second run: fresh cache, fetch not called again
+            rc2, out2, _, _ = self.run_main(td, fetch)
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(out2.strip())["cached"])
+            self.assertEqual(len(calls), 1)
+
+    def test_equal_version_no_update_and_fetch_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err, _ = self.run_main(td, lambda: fake_release("v0.1.0"))
+            self.assertEqual(rc, 0)
+            self.assertFalse(json.loads(out.strip())["update"])
+        with tempfile.TemporaryDirectory() as td:
+            def boom():
+                raise OSError("network down")
+            rc, out, err, _ = self.run_main(td, boom)
+            self.assertEqual(rc, 2)
+            self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
