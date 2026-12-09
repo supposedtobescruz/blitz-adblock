@@ -62,7 +62,9 @@ def shield_bolt_layer(size, box, shield_top, shield_bot, bolt_col, bolt_end=None
     # inner rim light
     d.line(scale(shield_points(), box) + [scale(shield_points(), box)[0]], fill=(255, 255, 255, 60), width=max(3, size // 160), joint="curve")
     bolt = scale(BOLT, box)
-    if bolt_end:
+    if bolt_col is None:
+        pass  # shield-only variant: no bolt drawn
+    elif bolt_end:
         bgrad = vgradient((size, size), bolt_col, bolt_end).convert("RGBA")
         bmask = Image.new("L", (size, size), 0)
         ImageDraw.Draw(bmask).polygon(bolt, fill=255)
@@ -150,6 +152,118 @@ def banner(w=2560, h=1280):
     d.text((tx + 24, h * 0.695), pill, font=fp, fill=(196, 181, 253, 255))
     return img.resize((1280, 640), Image.LANCZOS)
 
+def blurred_blitz_bg(w, h):
+    """Blitz.gg favicon bolt as a heavily blurred, darkened cover background.
+    Source: assets/source/blitz-favicon.png (from blitz.gg; Blitz trademark)."""
+    src_path = os.path.join(HERE, "source", "blitz-favicon.png")
+    src = Image.open(src_path).convert("RGBA")
+    scale = max(w / src.width, h / src.height)
+    nw, nh = int(src.width * scale + 1), int(src.height * scale + 1)
+    big = src.resize((nw, nh), Image.LANCZOS)
+    x0, y0 = (nw - w) // 2, (nh - h) // 2
+    bg = big.crop((x0, y0, x0 + w, y0 + h)).filter(ImageFilter.GaussianBlur(max(w, h) // 42))
+    overlay = Image.new("RGBA", (w, h), (8, 11, 26, 168))
+    bg.alpha_composite(overlay)
+    return bg
+
+def red_shield_emblem(size):
+    return compose_emblem(size, (int(size*0.08), int(size*0.08), int(size*0.92), int(size*0.92)),
+                          (193, 18, 31), (120, 0, 0), (255, 198, 26), (255, 159, 28))
+
+def banner2(w=2560, h=1280):
+    img = blurred_blitz_bg(w, h)
+    d = ImageDraw.Draw(img, "RGBA")
+    es = int(h * 0.66)
+    img.alpha_composite(red_shield_emblem(es), (int(w * 0.055), (h - es) // 2))
+    tx = int(w * 0.38)
+    try:
+        fb = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", int(h * 0.105))
+        fs = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", int(h * 0.052))
+        fp = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", int(h * 0.040))
+    except OSError:
+        fb = fs = fp = ImageFont.load_default()
+    d.text((tx, h * 0.30), "BLITZ-ADBLOCK", font=fb, fill=(255, 255, 255, 255))
+    d.text((tx, h * 0.475), "Block Blitz.gg in-app ads —", font=fs, fill=(226, 232, 240, 255))
+    d.text((tx, h * 0.555), "scoped to Blitz only", font=fs, fill=(226, 232, 240, 255))
+    pill = "PAC  ·  LOCAL PROXY  ·  INSTALLER"
+    d.rounded_rectangle([tx, h * 0.68, tx + d.textlength(pill, font=fp) + 48, h * 0.68 + int(h * 0.075)], radius=28,
+                        outline=(255, 255, 255, 170), width=3)
+    d.text((tx + 24, h * 0.695), pill, font=fp, fill=(255, 255, 255, 235))
+    return img.resize((1280, 640), Image.LANCZOS)
+
+def logo3(size=1024):
+    img = blurred_blitz_bg(size, size)
+    es = int(size * 0.84)
+    img.alpha_composite(red_shield_emblem(es), ((size - es) // 2, (size - es) // 2))
+    return img.convert("RGB")
+
+def shield_only_emblem(size):
+    layer = compose_emblem(size, (int(size*0.08), int(size*0.08), int(size*0.92), int(size*0.92)),
+                          (193, 18, 31), (120, 0, 0), None, None)
+    d = ImageDraw.Draw(layer)
+    # black outer outline around the shield (~2px at final size)
+    box = (int(size*0.08), int(size*0.08), int(size*0.92), int(size*0.92))
+    pts = scale(shield_points(), box)
+    d.line(pts + [pts[0]], fill=(0, 0, 0, 255), width=max(2, int(size * 0.004)), joint="curve")
+    # "imNOTpayingUbro" on ONE line, shrunk to fit the shield width
+    line = "imNOTpayingUbro"
+    fs = int(size * 0.075)
+    def font_at(px):
+        try:
+            return ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", px)
+        except OSError:
+            return ImageFont.load_default()
+    font = font_at(fs)
+    while fs > 8 and d.textlength(line, font=font) > size * 0.48:
+        fs -= 2
+        font = font_at(fs)
+    w = d.textlength(line, font=font)
+    x, y = size / 2 - w / 2, size * 0.40 - fs / 2
+    d.text((x + 2, y + 2), line, font=font, fill=(0, 0, 0, 110))
+    d.text((x, y), line, font=font, fill=(255, 255, 255, 255))
+    # wilted rose (🥀) emoji under the text, centered in the shield
+    emoji_path = os.path.join(HERE, "source", "wilted-rose-noto.png")
+    esz = int(size * 0.17)
+    if os.path.exists(emoji_path):
+        emo = Image.open(emoji_path).convert("RGBA").resize((esz, esz), Image.LANCZOS)
+        layer.alpha_composite(emo, (int(size / 2 - esz / 2), int(size * 0.47)))
+    else:
+        try:
+            efont = ImageFont.truetype(r"C:\Windows\Fonts\seguiemj.ttf", esz)
+            bb = d.textbbox((0, 0), "\U0001F940", font=efont)
+            ew, eh = bb[2] - bb[0], bb[3] - bb[1]
+            d.text((size / 2 - ew / 2 - bb[0], size * 0.47 - bb[1]), "\U0001F940", font=efont, embedded_color=True)
+        except Exception:
+            pass
+    return layer
+
+def logo4(size=1024):
+    img = blurred_blitz_bg(size, size)
+    es = int(size * 0.84)
+    img.alpha_composite(shield_only_emblem(es), ((size - es) // 2, (size - es) // 2))
+    return img.convert("RGB")
+
+def banner3(w=2560, h=1280):
+    img = blurred_blitz_bg(w, h)
+    d = ImageDraw.Draw(img, "RGBA")
+    es = int(h * 0.66)
+    img.alpha_composite(shield_only_emblem(es), (int(w * 0.055), (h - es) // 2))
+    tx = int(w * 0.38)
+    try:
+        fb = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", int(h * 0.105))
+        fs = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", int(h * 0.052))
+        fp = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", int(h * 0.040))
+    except OSError:
+        fb = fs = fp = ImageFont.load_default()
+    d.text((tx, h * 0.30), "BLITZ-ADBLOCK", font=fb, fill=(255, 255, 255, 255))
+    d.text((tx, h * 0.475), "Block Blitz.gg in-app ads —", font=fs, fill=(226, 232, 240, 255))
+    d.text((tx, h * 0.555), "scoped to Blitz only", font=fs, fill=(226, 232, 240, 255))
+    pill = "PAC  ·  LOCAL PROXY  ·  INSTALLER"
+    d.rounded_rectangle([tx, h * 0.68, tx + d.textlength(pill, font=fp) + 48, h * 0.68 + int(h * 0.075)], radius=28,
+                        outline=(255, 255, 255, 170), width=3)
+    d.text((tx + 24, h * 0.695), pill, font=fp, fill=(255, 255, 255, 235))
+    return img.resize((1280, 640), Image.LANCZOS)
+
 def main():
     S = 2048
     box = (int(S*0.07), int(S*0.07), int(S*0.93), int(S*0.93))
@@ -160,6 +274,11 @@ def main():
     bg.convert("RGB").resize((1024, 1024), Image.LANCZOS).save(os.path.join(OUT, "logo-1-bolt-shield.png"))
     hex_logo(1024).convert("RGB").save(os.path.join(OUT, "logo-2-hex-bolt.png"))
     banner().convert("RGB").save(os.path.join(OUT, "banner-1.png"))
+    if os.path.exists(os.path.join(HERE, "source", "blitz-favicon.png")):
+        banner2().convert("RGB").save(os.path.join(OUT, "banner-2-blurred-blitz.png"))
+        logo3(1024).save(os.path.join(OUT, "logo-3-blurred-blitz.png"))
+        logo4(1024).save(os.path.join(OUT, "logo-4-shield-only.png"))
+        banner3().convert("RGB").save(os.path.join(OUT, "banner-3-shield-only.png"))
     svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
     <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
