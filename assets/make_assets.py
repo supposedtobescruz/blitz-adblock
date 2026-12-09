@@ -273,35 +273,14 @@ def banner3(w=2560, h=1280):
     return img.resize((1280, 640), Image.LANCZOS)
 
 def main():
-    S = 2048
-    box = (int(S*0.07), int(S*0.07), int(S*0.93), int(S*0.93))
-    bg = Image.new("RGBA", (S, S), (8, 11, 26, 255))
-    emb = compose_emblem(S, box, (124, 58, 237), (37, 99, 235), (255, 198, 26), (255, 159, 28))
-    bg.alpha_composite(emb)
-    bg.convert("RGB").resize((1024, 1024), Image.LANCZOS).save(os.path.join(HERE, "logo.png"))
-    bg.convert("RGB").resize((1024, 1024), Image.LANCZOS).save(os.path.join(OUT, "logo-1-bolt-shield.png"))
-    hex_logo(1024).convert("RGB").save(os.path.join(OUT, "logo-2-hex-bolt.png"))
-    banner().convert("RGB").save(os.path.join(OUT, "banner-1.png"))
-    if os.path.exists(os.path.join(HERE, "source", "blitz-favicon.png")):
-        banner2().convert("RGB").save(os.path.join(OUT, "banner-2-blurred-blitz.png"))
-        logo3(1024).save(os.path.join(OUT, "logo-3-blurred-blitz.png"))
-        logo4(1024).save(os.path.join(OUT, "logo-4-shield-only.png"))
-        banner3().convert("RGB").save(os.path.join(OUT, "banner-3-shield-only.png"))
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#2563EB"/>
-    </linearGradient>
-    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFC61A"/><stop offset="1" stop-color="#FF9F1C"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="96" fill="#080B1A"/>
-  <path d="M84 96 C170 54 342 54 428 96 L428 254 C424 366 352 436 256 474 C160 436 88 366 84 254 Z" fill="url(#shield)"/>
-  <polygon points="292,92 168,286 240,286 208,420 344,220 264,220" fill="url(#bolt)"/>
-</svg>'''
-    open(os.path.join(HERE, "logo.svg"), "w", encoding="utf-8").write(svg)
-    print("written: logo.svg logo.png candidates/logo-1-bolt-shield.png candidates/logo-2-hex-bolt.png candidates/banner-1.png")
+    # Only the final shield-only variants are generated now; earlier
+    # candidates (violet shield+bolt, hex, banner-1/2, logo-3) were pruned
+    # from the repo. Their drawing helpers remain below for reference.
+    if not os.path.exists(os.path.join(HERE, "source", "blitz-favicon.png")):
+        raise SystemExit("missing assets/source/blitz-favicon.png (blurred background source)")
+    logo4(1024).save(os.path.join(OUT, "logo-4-shield-only.png"))
+    banner3().convert("RGB").save(os.path.join(OUT, "banner-3-shield-only.png"))
+    print("written: candidates/logo-4-shield-only.png candidates/banner-3-shield-only.png")
 
 if __name__ == "__main__":
     main()
