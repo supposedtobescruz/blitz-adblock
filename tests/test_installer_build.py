@@ -170,7 +170,7 @@ class InstallerBuildTests(unittest.TestCase):
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env = dict(os.environ)
-            env["LOCALAPPDATA"] = install_root
+            env["BLITZ_NOADS_INSTALL_DIR"] = os.path.join(install_root, "BlitzNoAds", "app")
             silent = _run([exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL)
             self.assertEqual(silent.returncode, 0, silent.stdout + silent.stderr)
             app_dir = os.path.join(install_root, "BlitzNoAds", "app")

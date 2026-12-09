@@ -85,6 +85,12 @@ namespace BlitzNoAds
 
         internal static string GetInstallDir()
         {
+            // Test/support override: full install dir, bypasses LocalApplicationData.
+            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+            {
+                return Path.GetFullPath(overrideDir.Trim());
+            }
             return Path.Combine(
                 Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
