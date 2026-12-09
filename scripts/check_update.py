@@ -19,7 +19,9 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
+import uuid
 
 API_URL = "https://api.github.com/repos/supposedtobescruz/blitz-adblock/releases/latest"
 USER_AGENT = "blitz-adblock-update-check/1"
@@ -33,13 +35,13 @@ def parse_version(tag):
     core = tag.strip()
     if core.startswith(("v", "V")):
         core = core[1:]
-    core = core.split("-", 1)[0].strip()
+    core = core.split("-", 1)[0].split("+", 1)[0].strip()
     if not core:
         return None
     parts = core.split(".")
     out = []
     for part in parts:
-        if not part.isdigit():
+        if not part.isascii() or not part.isdigit():
             return None
         out.append(int(part))
     return tuple(out)
@@ -76,14 +78,42 @@ def current_version(app_root):
 
 
 def select_setup_asset(release):
-    for asset in (release or {}).get("assets") or []:
-        name = asset.get("name") or ""
-        if name.startswith("BlitzNoAds-Setup-") and name.endswith(".exe"):
-            return {
-                "asset_name": name,
-                "asset_url": asset.get("browser_download_url") or "",
-                "asset_size": asset.get("size"),
-            }
+    if not isinstance(release, dict):
+        return None
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        return None
+    tag = release.get("tag_name") or ""
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = asset.get("name")
+        if not isinstance(name, str):
+            continue
+        if "/" in name or "\\" in name or ".." in name.split(".")[:-1]:
+            continue
+        if not name.startswith("BlitzNoAds-Setup-") or not name.endswith(".exe"):
+            continue
+        # Bind asset to the release tag version when the name carries one.
+        m = re.match(r"^BlitzNoAds-Setup-(.+?)\.exe$", name)
+        if m and tag and m.group(1) != tag.lstrip("vV"):
+            continue
+        url = asset.get("browser_download_url") or ""
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            continue
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not (host.endswith("github.com") or host.endswith("githubusercontent.com")):
+            continue
+        size = asset.get("size")
+        return {
+            "asset_name": name,
+            "asset_url": url,
+            "asset_size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+        }
     return None
 
 
@@ -96,16 +126,17 @@ def cache_fresh(cache_path, now_ts=None, max_age=CACHE_MAX_AGE_SECONDS):
     if not isinstance(data, dict):
         return False
     checked = data.get("checked_at")
-    if not isinstance(checked, (int, float)):
+    if isinstance(checked, bool) or not isinstance(checked, (int, float)):
         return False
     now = time.time() if now_ts is None else now_ts
-    return (now - checked) < max_age
+    age = now - checked
+    return 0 <= age < max_age
 
 
 def write_cache(cache_path, data):
     parent = os.path.dirname(os.path.abspath(cache_path))
     os.makedirs(parent, exist_ok=True)
-    tmp = cache_path + ".tmp"
+    tmp = "%s.%d.%s.tmp" % (cache_path, os.getpid(), uuid.uuid4().hex[:8])
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -147,8 +178,17 @@ def main(argv=None, fetch_fn=None):
         print("update check failed: %s" % exc, file=sys.stderr)
         return 2
 
-    tag = (release or {}).get("tag_name") or ""
+    if not isinstance(release, dict):
+        print("update check failed: release payload is not an object", file=sys.stderr)
+        return 2
+    tag = release.get("tag_name") or ""
+    if parse_version(tag) is None:
+        print("update check failed: release has no parseable tag", file=sys.stderr)
+        return 2
     asset = select_setup_asset(release)
+    if asset is None:
+        print("update check incomplete: no usable setup asset in release", file=sys.stderr)
+        return 2
     cache_data = {
         "checked_at": now,
         "latest_tag": tag,

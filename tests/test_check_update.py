@@ -7,12 +7,15 @@ import check_update as cu
 
 
 def fake_release(tag="v0.2.0"):
+    ver = tag.lstrip("vV")
     return {
         "tag_name": tag,
         "assets": [
-            {"name": "blitz-adblock-v0.2.0.zip", "browser_download_url": "https://x/z.zip", "size": 1},
-            {"name": "BlitzNoAds-Clean-0.2.0.exe", "browser_download_url": "https://x/c.exe", "size": 2},
-            {"name": "BlitzNoAds-Setup-0.2.0.exe", "browser_download_url": "https://x/s.exe", "size": 3},
+            {"name": "blitz-adblock-%s.zip" % ver, "browser_download_url": "https://x/z.zip", "size": 1},
+            {"name": "BlitzNoAds-Clean-%s.exe" % ver, "browser_download_url": "https://x/c.exe", "size": 2},
+            {"name": "BlitzNoAds-Setup-%s.exe" % ver,
+             "browser_download_url": "https://github.com/o/r/releases/download/%s/BlitzNoAds-Setup-%s.exe" % (tag, ver),
+             "size": 3},
         ],
     }
 
@@ -52,7 +55,7 @@ class AssetAndCacheTests(unittest.TestCase):
     def test_select_setup_asset(self):
         a = cu.select_setup_asset(fake_release())
         self.assertEqual(a["asset_name"], "BlitzNoAds-Setup-0.2.0.exe")
-        self.assertEqual(a["asset_url"], "https://x/s.exe")
+        self.assertTrue(a["asset_url"].startswith("https://github.com/"))
         self.assertIsNone(cu.select_setup_asset({"assets": []}))
         self.assertIsNone(cu.select_setup_asset({}))
 
@@ -91,8 +94,9 @@ class MainTests(unittest.TestCase):
             self.assertEqual(rc, 10)
             data = json.loads(out.strip().splitlines()[-1])
             self.assertTrue(data["update"])
-            self.assertEqual(data["asset_url"], "https://x/s.exe")
-            saved = json.load(open(cache))
+            self.assertTrue(data["asset_url"].startswith("https://github.com/"))
+            with open(cache, encoding="utf-8") as fh:
+                saved = json.load(fh)
             self.assertEqual(saved["latest_tag"], "v0.2.0")
             self.assertEqual(saved["current"], "0.1.0")
             # second run: fresh cache, fetch not called again
@@ -112,6 +116,52 @@ class MainTests(unittest.TestCase):
             rc, out, err, _ = self.run_main(td, boom)
             self.assertEqual(rc, 2)
             self.assertNotIn("Traceback", err)
+
+
+class RobustnessTests(unittest.TestCase):
+    def test_parse_version_unicode_and_build_meta(self):
+        self.assertIsNone(cu.parse_version("v1.\u00b2.3"))
+        self.assertEqual(cu.parse_version("v1.2.3+build5"), (1, 2, 3))
+
+    def test_cache_future_and_bool_not_fresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "c.json")
+            cu.write_cache(p, {"checked_at": 9999999999})
+            self.assertFalse(cu.cache_fresh(p, now_ts=1000))
+            cu.write_cache(p, {"checked_at": True})
+            self.assertFalse(cu.cache_fresh(p, now_ts=1000))
+
+    def test_traversal_asset_name_rejected(self):
+        rel = {"tag_name": "v9.9.9", "assets": [
+            {"name": r"BlitzNoAds-Setup-..\..\evil.exe",
+             "browser_download_url": "https://github.com/x/evil.exe", "size": 1},
+            {"name": "BlitzNoAds-Setup-9.9.9.exe",
+             "browser_download_url": "https://github.com/x/good.exe", "size": 2},
+        ]}
+        picked = cu.select_setup_asset(rel)
+        self.assertEqual(picked["asset_name"], "BlitzNoAds-Setup-9.9.9.exe")
+
+    def test_malformed_release_shapes_exit2_no_cache(self):
+        shapes = [
+            ["not-a-dict"],
+            {"tag_name": "v1.2.3", "assets": [None]},
+            {"tag_name": "v1.2.3", "assets": ["x"]},
+            {"tag_name": "v1.2.3", "assets": [{"name": 123}]},
+            {"tag_name": "v1.2.3", "assets": []},
+            {"assets": []},
+        ]
+        for shape in shapes:
+            with tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, "version.txt"), "w") as fh:
+                    fh.write("0.1.0\n")
+                cache = os.path.join(td, "build", "update-check.json")
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cu.main(["--app-root", td, "--cache", cache],
+                                 fetch_fn=lambda s=shape: s)
+                self.assertEqual(rc, 2, shape)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertFalse(os.path.exists(cache), shape)
 
 
 if __name__ == "__main__":

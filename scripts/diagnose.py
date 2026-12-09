@@ -195,6 +195,8 @@ def collect_pac(build_dir: str, domains_path: str) -> list[str]:
         try:
             with open(state_path, encoding="utf-8") as fh:
                 state = json.load(fh)
+            if not isinstance(state, dict):
+                raise ValueError("top-level JSON is %s, not an object" % type(state).__name__)
             lines.append(
                 "  state: %s (version %s, %s domains)"
                 % (state_path, state.get("version", "?"), state.get("domain_count", "?"))

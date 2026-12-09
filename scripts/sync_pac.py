@@ -168,26 +168,14 @@ def main() -> int:
     for name, text in zip(artifacts, (pac, mini, url)):
         atomic_write_text(os.path.join(out_dir, name), text, "ascii")
 
-    atomic_write_text(
-        state_path,
-        json.dumps(
-            {
-                "version": version,
-                "domains": digest,
-                "domain_count": len(domains),
-                "asar": file_digest(asar),
-                "generated": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
-            },
-            indent=2,
-        ),
-        "utf-8",
-    )
-
     # Ask the launcher to clear the HTTP caches only when something the cached
     # creatives depend on changed. Missing or corrupt state (first ever regen)
     # counts as a first run: a clean cache then is safe and costs one backup
     # move. --force with unchanged version and digest regenerates the PAC but
     # writes no marker, because no input changed.
+    # The marker is written BEFORE the new state: if it cannot be written we
+    # abort without recording the new state, so the next run regenerates and
+    # retries the marker instead of losing the cache clear forever.
     first_run = previous_version is None and previous_digest is None
     reasons = []
     if first_run:
@@ -204,7 +192,23 @@ def main() -> int:
             atomic_write_text(marker, "; ".join(reasons), "utf-8")
             print("note: %s, cache-clear marker written" % "; ".join(reasons))
         except OSError as exc:
-            print("note: could not write %s: %s" % (marker, exc))
+            print("ERROR: could not write %s: %s" % (marker, exc), file=sys.stderr)
+            return 1
+
+    atomic_write_text(
+        state_path,
+        json.dumps(
+            {
+                "version": version,
+                "domains": digest,
+                "domain_count": len(domains),
+                "asar": file_digest(asar),
+                "generated": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+            },
+            indent=2,
+        ),
+        "utf-8",
+    )
 
     print(
         "regenerated: Blitz %s, %d domains, url %d chars"

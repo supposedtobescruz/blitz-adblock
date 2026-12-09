@@ -157,7 +157,10 @@ def analyze(path: str, domains=None) -> dict:
     ad_failing_ids = set()
     ad_ids = {}
     for src_id, url in ids.items():
-        host = urllib.parse.urlsplit(url).hostname
+        try:
+            host = urllib.parse.urlsplit(url).hostname
+        except ValueError:
+            continue  # malformed URL (e.g. bad IPv6 literal) must not kill analysis
         if not host:
             continue
         if is_tracker(host):

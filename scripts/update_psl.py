@@ -59,9 +59,25 @@ def main() -> int:
         print("ERROR: could not download PSL: %s" % last_error, file=sys.stderr)
         return 1
 
-    text = data.decode("utf-8")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        print("ERROR: downloaded PSL is not valid UTF-8: %s" % exc, file=sys.stderr)
+        return 1
     if "BEGIN ICANN DOMAINS" not in text or "END PRIVATE DOMAINS" not in text:
         print("ERROR: downloaded content does not look like the PSL", file=sys.stderr)
+        return 1
+    rules = {
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("//")
+    }
+    if len(rules) < 5000 or "com.tr" not in rules or "cloudfront.net" not in rules:
+        print(
+            "ERROR: downloaded PSL failed sanity checks (%d rules, markers ok but content suspicious); keeping existing file"
+            % len(rules),
+            file=sys.stderr,
+        )
         return 1
 
     fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(out_path), suffix=".tmp")
