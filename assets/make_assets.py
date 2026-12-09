@@ -222,11 +222,19 @@ def shield_only_emblem(size):
     d.text((x + 2, y + 2), line, font=font, fill=(0, 0, 0, 110))
     d.text((x, y), line, font=font, fill=(255, 255, 255, 255))
     # wilted rose (🥀) emoji under the text, centered in the shield
-    emoji_path = os.path.join(HERE, "source", "wilted-rose-noto.png")
+    apple_path = os.path.join(HERE, "source", "wilted-rose-apple.png")
+    noto_path = os.path.join(HERE, "source", "wilted-rose-noto.png")
+    emoji_path = apple_path if os.path.exists(apple_path) else noto_path
     esz = int(size * 0.17)
     if os.path.exists(emoji_path):
         emo = Image.open(emoji_path).convert("RGBA").resize((esz, esz), Image.LANCZOS)
-        layer.alpha_composite(emo, (int(size / 2 - esz / 2), int(size * 0.47)))
+        # soft black shadow under the emoji
+        shadow = Image.new("RGBA", (esz, esz), (0, 0, 0, 255))
+        shadow.putalpha(emo.split()[3].point(lambda a: int(a * 0.55)))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(max(2, esz // 36)))
+        ex, ey = int(size / 2 - esz / 2), int(size * 0.47)
+        layer.alpha_composite(shadow, (ex + max(2, esz // 36), ey + max(3, esz // 28)))
+        layer.alpha_composite(emo, (ex, ey))
     else:
         try:
             efont = ImageFont.truetype(r"C:\Windows\Fonts\seguiemj.ttf", esz)
