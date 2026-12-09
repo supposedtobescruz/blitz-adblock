@@ -57,6 +57,27 @@ function Invoke-Csc([string[]]$CscArguments) {
     }
 }
 
+function Get-Sha256Hex([string]$Path) {
+    # Get-FileHash lives in Microsoft.PowerShell.Utility, which some hosts
+    # (notably CI images) fail to autoload; fall back to .NET SHA256 there.
+    if (Get-Command Get-FileHash -ErrorAction SilentlyContinue) {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    }
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([System.BitConverter]::ToString($sha256.ComputeHash($stream)) -replace '-', '')
+        }
+        finally {
+            $sha256.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
 $frameworkDir = Split-Path -Parent $csc
 
 # --- build the IFEO wrapper first -------------------------------------------
@@ -202,17 +223,17 @@ Invoke-Csc $cleanArguments
 
 # --- report -----------------------------------------------------------------
 $exe = Get-Item -LiteralPath $exePath
-$hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+$hash = Get-Sha256Hex $exePath
 Write-Host "installer: $exePath"
 Write-Host "size: $($exe.Length) bytes"
 Write-Host "sha256: $hash"
 $cleanExe = Get-Item -LiteralPath $cleanExePath
-$cleanHash = (Get-FileHash -LiteralPath $cleanExePath -Algorithm SHA256).Hash
+$cleanHash = Get-Sha256Hex $cleanExePath
 Write-Host "cleaner: $cleanExePath"
 Write-Host "size: $($cleanExe.Length) bytes"
 Write-Host "sha256: $cleanHash"
 $wrapper = Get-Item -LiteralPath $wrapperExe
-$wrapperHash = (Get-FileHash -LiteralPath $wrapperExe -Algorithm SHA256).Hash
+$wrapperHash = Get-Sha256Hex $wrapperExe
 Write-Host "wrapper: $wrapperExe"
 Write-Host "size: $($wrapper.Length) bytes"
 Write-Host "sha256: $wrapperHash"

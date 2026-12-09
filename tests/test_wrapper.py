@@ -73,6 +73,22 @@ def _csc(arguments, framework_dir, timeout=120):
     return result
 
 
+def _cleanup_with_retry(tempdir, timeout=15.0):
+    # The wrapper spawns the recorder fire-and-forget (Process.Start, no
+    # wait), so the recorder can still be exiting — holding its exe image
+    # locked — when a test finishes. Windows then refuses the unlink.
+    # Retry briefly instead of failing an otherwise-green test on cleanup.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            tempdir.cleanup()
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def _wait_for_record(path, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -124,7 +140,7 @@ class WrapperTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls._build.cleanup()
+        _cleanup_with_retry(cls._build)
 
     def setUp(self):
         self._install = tempfile.TemporaryDirectory()
@@ -150,7 +166,7 @@ class WrapperTests(unittest.TestCase):
         self.log = os.path.join(self.install_dir, "build", "wrapper.log")
 
     def tearDown(self):
-        self._install.cleanup()
+        _cleanup_with_retry(self._install)
 
     def _write_config(self, proxy_port_file=""):
         with open(self.config, "w", encoding="utf-8") as fh:
