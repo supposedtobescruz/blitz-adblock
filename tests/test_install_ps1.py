@@ -240,6 +240,134 @@ class InstallScriptTests(unittest.TestCase):
             finally:
                 _remove_key(key)
 
+    def test_install_whatif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _make_payload_app(tmp)
+            base = os.path.join(app, "scripts")
+
+            fake_blitz_dir = os.path.join(tmp, "Blitz")
+            os.makedirs(fake_blitz_dir)
+            fake_exe = os.path.join(fake_blitz_dir, "Blitz.exe")
+            with open(fake_exe, "wb"):
+                pass
+
+            shortcut_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcut_dir)
+            lnk = os.path.join(shortcut_dir, "Blitz.lnk")
+            _create_shortcut(lnk, fake_exe, "--autostart", fake_blitz_dir)
+
+            build_dir = os.path.join(tmp, "build")
+            desktop_dir = os.path.join(tmp, "desktop")
+            os.makedirs(desktop_dir)
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            state_path = os.path.join(tmp, "wiring-state.json")
+            version_file = os.path.join(tmp, "version.txt")
+            key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            base_key = key + "IFEO"
+            ifeo_parent = base_key + "\\IFEO"
+            ifeo_key_path = ifeo_parent + "\\Blitz.exe"
+
+            try:
+                proc = _ps_script(
+                    INSTALL,
+                    [
+                        "-Base",
+                        base,
+                        "-BuildDir",
+                        build_dir,
+                        "-ShortcutDirs",
+                        shortcut_dir,
+                        "-StatePath",
+                        state_path,
+                        "-DesktopDir",
+                        desktop_dir,
+                        "-StartMenuDir",
+                        start_menu_dir,
+                        "-UninstallKeyPath",
+                        key,
+                        "-SkipAutostart",
+                        "-VersionFilePath",
+                        version_file,
+                        "-IfeoRootPath",
+                        ifeo_parent,
+                        "-BlitzInstallDir",
+                        fake_blitz_dir,
+                        "-WhatIf",
+                    ],
+                    timeout=180,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                # Every mutating step logged its would-do line instead of
+                # running, including retarget_shortcuts.ps1's own DryRun
+                # "would retarget:" output.
+                self.assertIn("would generate PAC", proc.stdout)
+                self.assertIn("would retarget:", proc.stdout)
+                self.assertIn("would create desktop shortcut", proc.stdout)
+                self.assertIn("would create Start Menu folder", proc.stdout)
+                for name in START_MENU_NAMES:
+                    self.assertIn("would create Start Menu shortcut", proc.stdout)
+                    self.assertIn(name, proc.stdout)
+                self.assertIn("would register uninstall entry", proc.stdout)
+                self.assertIn(key, proc.stdout)
+                self.assertIn("would write version file", proc.stdout)
+                self.assertIn(version_file, proc.stdout)
+                self.assertIn("would register IFEO", proc.stdout)
+                self.assertIn(ifeo_key_path, proc.stdout)
+                self.assertIn(
+                    "install WhatIf complete: no changes were made", proc.stdout
+                )
+
+                # Nothing was actually written anywhere.
+                self.assertFalse(
+                    os.path.exists(os.path.join(desktop_dir, "Blitz (no ads).lnk")),
+                    "desktop shortcut created despite -WhatIf",
+                )
+                self.assertFalse(
+                    os.path.exists(start_menu_dir),
+                    "Start Menu folder created despite -WhatIf",
+                )
+                self.assertFalse(
+                    os.path.exists(version_file),
+                    "version file written despite -WhatIf",
+                )
+                self.assertFalse(
+                    os.path.exists(state_path),
+                    "wiring state written despite -WhatIf",
+                )
+                self.assertFalse(
+                    os.path.exists(os.path.join(build_dir, "blitz-pac-url.txt")),
+                    "PAC generated despite -WhatIf",
+                )
+                self.assertFalse(
+                    os.path.exists(
+                        os.path.join(app, "wrapper", "wrapper.config.json")
+                    ),
+                    "IFEO wrapper config written despite -WhatIf",
+                )
+                self.assertEqual(_debugger_value(ifeo_key_path), "")
+
+                probe = _ps(
+                    "Get-ItemProperty -Path %s -ErrorAction Stop | Out-Null"
+                    % _ps_quote(key)
+                )
+                self.assertNotEqual(
+                    probe.returncode,
+                    0,
+                    "uninstall registry key created despite -WhatIf",
+                )
+
+                # The existing shortcut still points at the real Blitz.exe.
+                target = _ps(
+                    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); "
+                    "$s.TargetPath" % _ps_quote(lnk)
+                )
+                self.assertEqual(target.returncode, 0, target.stderr)
+                self.assertEqual(_canonical(target.stdout.strip()), _canonical(fake_exe))
+            finally:
+                _remove_key(key)
+                _remove_key(base_key)
+
     def test_skip_desktop_and_start_menu_shortcuts(self):
         with tempfile.TemporaryDirectory() as tmp:
             build_dir = os.path.join(tmp, "build")

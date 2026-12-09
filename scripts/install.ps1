@@ -16,6 +16,12 @@
 #
 # Individual steps are best effort: a failure is logged and the remaining steps
 # still run. Only a broken payload root is fatal.
+#
+# -WhatIf is a manual dry-run switch (this script deliberately does not use
+# SupportsShouldProcess): every mutating step is logged as "[WhatIf] would ..."
+# instead of running, and no file, shortcut or registry write happens. The
+# shortcut retarget still runs, with its own -DryRun switch, so its
+# would-retarget lines show what a real install would change.
 param(
     [string]$Base = $PSScriptRoot,
     [string]$BuildDir = '',
@@ -32,7 +38,8 @@ param(
     [switch]$SkipIfeo,
     [string]$IfeoRootPath = '',
     [string]$BlitzInstallDir = '',
-    [string]$VersionFilePath = ''
+    [string]$VersionFilePath = '',
+    [switch]$WhatIf
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,7 +77,12 @@ if ($missing.Count -gt 0) {
     exit 1
 }
 
-New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+if ($WhatIf) {
+    Write-InstallLog "[WhatIf] would create build directory: $BuildDir"
+}
+else {
+    New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+}
 Write-InstallLog "installing from $appRoot"
 Write-InstallLog "build directory: $BuildDir"
 
@@ -81,57 +93,69 @@ $pacUrl = Join-Path $BuildDir 'blitz-pac-url.txt'
 $python = $null
 try {
     . (Join-Path $Base 'python_resolve.ps1')
-    $python = Get-BlitzPython -CacheDir $BuildDir
+    if ($WhatIf) {
+        # Empty cache dir: the probe may run, but it must not write
+        # python-path.txt into the build directory.
+        $python = Get-BlitzPython -CacheDir ''
+    }
+    else {
+        $python = Get-BlitzPython -CacheDir $BuildDir
+    }
 }
 catch {
     Write-InstallLog "WARNING: Python probe failed: $($_.Exception.Message)"
 }
 
-if ($python) {
-    Write-InstallLog "python: $python"
-    try {
-        $syncScript = Join-Path $Base 'sync_pac.py'
-        $syncOutput = & $python $syncScript --out $BuildDir 2>&1
-        foreach ($line in @($syncOutput)) {
-            if ($line) { Write-InstallLog "  $line" }
-        }
-    }
-    catch {
-        Write-InstallLog "sync_pac.py failed, falling back to make_pac.py: $($_.Exception.Message)"
-    }
+if ($WhatIf) {
+    Write-InstallLog "[WhatIf] would generate PAC into $BuildDir (sync_pac.py, make_pac.py and make_pac.ps1 skipped)"
 }
 else {
-    Write-InstallLog 'WARNING: Python 3 not found; using the PowerShell PAC generator.'
-}
-
-if (-not (Test-Path -LiteralPath $pacUrl) -and $python) {
-    try {
-        $makeScript = Join-Path $Base 'make_pac.py'
-        $makeOutput = & $python $makeScript --out $BuildDir 2>&1
-        foreach ($line in @($makeOutput)) {
-            if ($line) { Write-InstallLog "  $line" }
+    if ($python) {
+        Write-InstallLog "python: $python"
+        try {
+            $syncScript = Join-Path $Base 'sync_pac.py'
+            $syncOutput = & $python $syncScript --out $BuildDir 2>&1
+            foreach ($line in @($syncOutput)) {
+                if ($line) { Write-InstallLog "  $line" }
+            }
+        }
+        catch {
+            Write-InstallLog "sync_pac.py failed, falling back to make_pac.py: $($_.Exception.Message)"
         }
     }
-    catch {
-        Write-InstallLog "make_pac.py failed: $($_.Exception.Message)"
+    else {
+        Write-InstallLog 'WARNING: Python 3 not found; using the PowerShell PAC generator.'
     }
-}
 
-if (-not (Test-Path -LiteralPath $pacUrl)) {
-    try {
-        & $makePac -Out $BuildDir
+    if (-not (Test-Path -LiteralPath $pacUrl) -and $python) {
+        try {
+            $makeScript = Join-Path $Base 'make_pac.py'
+            $makeOutput = & $python $makeScript --out $BuildDir 2>&1
+            foreach ($line in @($makeOutput)) {
+                if ($line) { Write-InstallLog "  $line" }
+            }
+        }
+        catch {
+            Write-InstallLog "make_pac.py failed: $($_.Exception.Message)"
+        }
     }
-    catch {
-        Write-InstallLog "make_pac.ps1 failed: $($_.Exception.Message)"
-    }
-}
 
-if (Test-Path -LiteralPath $pacUrl) {
-    Write-InstallLog "PAC generated: $pacUrl"
-}
-else {
-    Write-InstallLog ('WARNING: PAC generation failed. launch_noads.ps1 will retry ' +
-        'on the first launch, but Blitz may start without the PAC until then.')
+    if (-not (Test-Path -LiteralPath $pacUrl)) {
+        try {
+            & $makePac -Out $BuildDir
+        }
+        catch {
+            Write-InstallLog "make_pac.ps1 failed: $($_.Exception.Message)"
+        }
+    }
+
+    if (Test-Path -LiteralPath $pacUrl) {
+        Write-InstallLog "PAC generated: $pacUrl"
+    }
+    else {
+        Write-InstallLog ('WARNING: PAC generation failed. launch_noads.ps1 will retry ' +
+            'on the first launch, but Blitz may start without the PAC until then.')
+    }
 }
 
 # --- shortcuts and autostart wiring -----------------------------------------
@@ -147,8 +171,17 @@ if (-not $SkipShortcuts) {
         }
         if ($ShortcutDirs) { $retargetArgs['ShortcutDirs'] = $ShortcutDirs }
         if ($SkipAutostart) { $retargetArgs['SkipAutostart'] = $true }
+        if ($WhatIf) {
+            $retargetArgs['DryRun'] = $true
+            Write-InstallLog "[WhatIf] would retarget existing Blitz shortcuts (retarget_shortcuts.ps1 -DryRun; state: $StatePath)"
+        }
         & $retarget @retargetArgs
-        Write-InstallLog "existing Blitz shortcuts retargeted (state: $StatePath)"
+        if ($WhatIf) {
+            Write-InstallLog '[WhatIf] shortcut retarget dry-run complete (no shortcuts changed)'
+        }
+        else {
+            Write-InstallLog "existing Blitz shortcuts retargeted (state: $StatePath)"
+        }
     }
     catch {
         Write-InstallLog "WARNING: shortcut retarget failed: $($_.Exception.Message)"
@@ -156,10 +189,22 @@ if (-not $SkipShortcuts) {
 
     if (-not $SkipDesktopShortcut) {
         try {
-            $shortcutArgs = @{ Base = $Base }
-            if ($DesktopDir) { $shortcutArgs['DesktopDir'] = $DesktopDir }
-            & (Join-Path $Base 'make_shortcut.ps1') @shortcutArgs
-            Write-InstallLog 'desktop shortcut created'
+            if ($WhatIf) {
+                $desktopDirForWhatIf = if ([string]::IsNullOrWhiteSpace($DesktopDir)) {
+                    [Environment]::GetFolderPath('Desktop')
+                }
+                else {
+                    $DesktopDir
+                }
+                $desktopLnk = Join-Path $desktopDirForWhatIf 'Blitz (no ads).lnk'
+                Write-InstallLog "[WhatIf] would create desktop shortcut: $desktopLnk (target: powershell.exe -File `"$launcher`")"
+            }
+            else {
+                $shortcutArgs = @{ Base = $Base }
+                if ($DesktopDir) { $shortcutArgs['DesktopDir'] = $DesktopDir }
+                & (Join-Path $Base 'make_shortcut.ps1') @shortcutArgs
+                Write-InstallLog 'desktop shortcut created'
+            }
         }
         catch {
             Write-InstallLog "WARNING: desktop shortcut failed: $($_.Exception.Message)"
@@ -177,9 +222,6 @@ if (-not $SkipShortcuts) {
             $diagnoseScript = Join-Path $Base 'diagnose_shortcut.ps1'
             $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
             $blitzDir = Split-Path -Parent $blitzExe
-
-            New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-            $shell = New-Object -ComObject WScript.Shell
 
             $links = @(
                 @{
@@ -205,19 +247,31 @@ if (-not $SkipShortcuts) {
                 }
             )
 
-            foreach ($link in $links) {
-                $lnk = Join-Path $StartMenuDir ($link.Name + '.lnk')
-                $shortcut = $shell.CreateShortcut($lnk)
-                $shortcut.TargetPath = $powershellExe
-                $shortcut.Arguments = [string]$link.Arguments
-                $shortcut.WorkingDirectory = [string]$link.WorkingDir
-                if ($link.Icon -and (Test-Path -LiteralPath $link.Icon)) {
-                    $shortcut.IconLocation = "$($link.Icon),0"
+            if ($WhatIf) {
+                Write-InstallLog "[WhatIf] would create Start Menu folder: $StartMenuDir"
+                foreach ($link in $links) {
+                    $lnk = Join-Path $StartMenuDir ($link.Name + '.lnk')
+                    Write-InstallLog "[WhatIf] would create Start Menu shortcut: $lnk"
                 }
-                $shortcut.Description = [string]$link.Description
-                $shortcut.Save()
             }
-            Write-InstallLog "Start Menu shortcuts created: $StartMenuDir"
+            else {
+                New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
+                $shell = New-Object -ComObject WScript.Shell
+
+                foreach ($link in $links) {
+                    $lnk = Join-Path $StartMenuDir ($link.Name + '.lnk')
+                    $shortcut = $shell.CreateShortcut($lnk)
+                    $shortcut.TargetPath = $powershellExe
+                    $shortcut.Arguments = [string]$link.Arguments
+                    $shortcut.WorkingDirectory = [string]$link.WorkingDir
+                    if ($link.Icon -and (Test-Path -LiteralPath $link.Icon)) {
+                        $shortcut.IconLocation = "$($link.Icon),0"
+                    }
+                    $shortcut.Description = [string]$link.Description
+                    $shortcut.Save()
+                }
+                Write-InstallLog "Start Menu shortcuts created: $StartMenuDir"
+            }
         }
         catch {
             Write-InstallLog "WARNING: Start Menu shortcuts failed: $($_.Exception.Message)"
@@ -250,13 +304,18 @@ if (-not $SkipUninstallRegister) {
         $uninstallString = '"' + $powershellExe + '" -NoProfile -ExecutionPolicy Bypass -File "' +
             $uninstallScript + '"'
 
-        New-Item -Path $UninstallKeyPath -Force | Out-Null
-        Set-ItemProperty -Path $UninstallKeyPath -Name DisplayName -Value 'Blitz NoAds'
-        Set-ItemProperty -Path $UninstallKeyPath -Name DisplayVersion -Value $version
-        Set-ItemProperty -Path $UninstallKeyPath -Name Publisher -Value 'supposedtobescruz'
-        Set-ItemProperty -Path $UninstallKeyPath -Name InstallLocation -Value $appRoot
-        Set-ItemProperty -Path $UninstallKeyPath -Name UninstallString -Value $uninstallString
-        Write-InstallLog "uninstall entry registered: $UninstallKeyPath (version $version)"
+        if ($WhatIf) {
+            Write-InstallLog "[WhatIf] would register uninstall entry: $UninstallKeyPath (version $version)"
+        }
+        else {
+            New-Item -Path $UninstallKeyPath -Force | Out-Null
+            Set-ItemProperty -Path $UninstallKeyPath -Name DisplayName -Value 'Blitz NoAds'
+            Set-ItemProperty -Path $UninstallKeyPath -Name DisplayVersion -Value $version
+            Set-ItemProperty -Path $UninstallKeyPath -Name Publisher -Value 'supposedtobescruz'
+            Set-ItemProperty -Path $UninstallKeyPath -Name InstallLocation -Value $appRoot
+            Set-ItemProperty -Path $UninstallKeyPath -Name UninstallString -Value $uninstallString
+            Write-InstallLog "uninstall entry registered: $UninstallKeyPath (version $version)"
+        }
     }
     catch {
         Write-InstallLog "WARNING: uninstall registration failed: $($_.Exception.Message)"
@@ -284,8 +343,13 @@ try {
     else {
         $VersionFilePath
     }
-    [System.IO.File]::WriteAllText($versionFile, $versionForFile + "`r`n", (New-Object System.Text.UTF8Encoding $false))
-    Write-InstallLog "version file written: $versionFile ($versionForFile)"
+    if ($WhatIf) {
+        Write-InstallLog "[WhatIf] would write version file: $versionFile ($versionForFile)"
+    }
+    else {
+        [System.IO.File]::WriteAllText($versionFile, $versionForFile + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+        Write-InstallLog "version file written: $versionFile ($versionForFile)"
+    }
 }
 catch {
     Write-InstallLog "WARNING: version file write failed: $($_.Exception.Message)"
@@ -306,6 +370,7 @@ $wrapperDir = Join-Path $appRoot 'wrapper'
 $wrapperExe = Join-Path $wrapperDir 'BlitzNoAdsWrapper.exe'
 $ifeoRegistered = 0
 $ifeoSkipped = 0
+$ifeoWouldRegister = 0
 
 if ($SkipIfeo) {
     Write-InstallLog 'IFEO registration skipped (-SkipIfeo)'
@@ -338,21 +403,28 @@ else {
     }
 
     try {
-        New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
-        $wrapperConfig = [ordered]@{
-            TargetExeName = 'Blitz.exe'
-            RealExeName   = 'BlitzReal.exe'
-            InstallDir    = $blitzDir
-            PacUrlFile    = (Join-Path $BuildDir 'blitz-pac-url.txt')
-            ProxyPortFile = (Join-Path $BuildDir 'proxy-port.txt')
+        if ($WhatIf) {
+            $configPath = Join-Path $wrapperDir 'wrapper.config.json'
+            Write-InstallLog "[WhatIf] would write IFEO wrapper config: $configPath"
+            Write-InstallLog '[WhatIf] would refresh hardlink: BlitzReal.exe is refreshed by the wrapper at first launch'
         }
-        $configPath = Join-Path $wrapperDir 'wrapper.config.json'
-        [System.IO.File]::WriteAllText(
-            $configPath,
-            ($wrapperConfig | ConvertTo-Json -Compress),
-            (New-Object System.Text.UTF8Encoding($false)))
-        Write-InstallLog "IFEO wrapper config: $configPath"
-        Write-InstallLog 'hardlink: BlitzReal.exe is refreshed by the wrapper at first launch'
+        else {
+            New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
+            $wrapperConfig = [ordered]@{
+                TargetExeName = 'Blitz.exe'
+                RealExeName   = 'BlitzReal.exe'
+                InstallDir    = $blitzDir
+                PacUrlFile    = (Join-Path $BuildDir 'blitz-pac-url.txt')
+                ProxyPortFile = (Join-Path $BuildDir 'proxy-port.txt')
+            }
+            $configPath = Join-Path $wrapperDir 'wrapper.config.json'
+            [System.IO.File]::WriteAllText(
+                $configPath,
+                ($wrapperConfig | ConvertTo-Json -Compress),
+                (New-Object System.Text.UTF8Encoding($false)))
+            Write-InstallLog "IFEO wrapper config: $configPath"
+            Write-InstallLog 'hardlink: BlitzReal.exe is refreshed by the wrapper at first launch'
+        }
     }
     catch {
         Write-InstallLog "WARNING: IFEO wrapper config failed: $($_.Exception.Message)"
@@ -382,10 +454,16 @@ else {
         }
 
         try {
-            New-Item -Path $keyPath -Force | Out-Null
-            Set-ItemProperty -LiteralPath $keyPath -Name Debugger -Value ('"' + $wrapperExe + '"')
-            Write-InstallLog "IFEO registered: $keyPath -> $wrapperExe"
-            $ifeoRegistered++
+            if ($WhatIf) {
+                Write-InstallLog "[WhatIf] would register IFEO: $keyPath -> $wrapperExe"
+                $ifeoWouldRegister++
+            }
+            else {
+                New-Item -Path $keyPath -Force | Out-Null
+                Set-ItemProperty -LiteralPath $keyPath -Name Debugger -Value ('"' + $wrapperExe + '"')
+                Write-InstallLog "IFEO registered: $keyPath -> $wrapperExe"
+                $ifeoRegistered++
+            }
         }
         catch {
             Write-InstallLog "WARNING: IFEO registration failed: $keyPath - $($_.Exception.Message)"
@@ -393,7 +471,12 @@ else {
         }
     }
 
-    Write-InstallLog "IFEO summary: $ifeoRegistered registered, $ifeoSkipped skipped"
+    if ($WhatIf) {
+        Write-InstallLog "[WhatIf] IFEO summary: $ifeoWouldRegister would register, $ifeoSkipped skipped"
+    }
+    else {
+        Write-InstallLog "IFEO summary: $ifeoRegistered registered, $ifeoSkipped skipped"
+    }
 }
 
 # --- summary -----------------------------------------------------------------
@@ -412,5 +495,10 @@ if (Test-Path -LiteralPath $blitzExe) {
 else {
     Write-InstallLog "WARNING: Blitz.exe not found at $blitzExe; install Blitz before launching."
 }
-Write-InstallLog 'done'
+if ($WhatIf) {
+    Write-InstallLog 'install WhatIf complete: no changes were made'
+}
+else {
+    Write-InstallLog 'done'
+}
 exit 0
