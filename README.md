@@ -1,5 +1,7 @@
 # blitz-adblock
 
+<p align="center"><img src="assets/candidates/logo-4-shield-only.png" width="220" alt="blitz-adblock logo: red shield with imNOTpayingUbro text and a wilted rose over a blurred Blitz bolt"></p>
+
 <p align="center"><b>Block the in-app advertising stack of the Blitz.gg desktop client on Windows — scoped to Blitz only, with no system-wide DNS or hosts changes required for the default PAC approach.</b></p>
 
 <p align="center">
