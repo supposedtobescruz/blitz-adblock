@@ -10,6 +10,7 @@
 // automation and smoke tests, so no GUI ever blocks a scripted run.
 // --dry-run extracts and runs nothing.
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
@@ -17,6 +18,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 
@@ -196,8 +198,96 @@ namespace BlitzNoAds
                     shown++;
                     if (shown >= 5) { break; }
                 }
+                bool hasManifest = false;
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    if (string.Equals(NormalizeEntryPath(entry.FullName), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasManifest = true;
+                        break;
+                    }
+                }
+                int verified = VerifyPayloadHashes(archive);
+                if (hasManifest)
+                {
+                    Console.WriteLine("payload integrity: OK (" + verified + " files)");
+                }
             }
             return true;
+        }
+
+        private static string NormalizeEntryPath(string path)
+        {
+            if (path == null) { return string.Empty; }
+            return path.Replace('/', '\\').TrimStart('\\');
+        }
+
+        private static string ComputeStreamSha256Hex(Stream stream)
+        {
+            using (SHA256 sha256 = SHA256.Create())
+            {
+                byte[] hashBytes = sha256.ComputeHash(stream);
+                StringBuilder builder = new StringBuilder(hashBytes.Length * 2);
+                foreach (byte b in hashBytes)
+                {
+                    builder.Append(b.ToString("x2"));
+                }
+                return builder.ToString();
+            }
+        }
+
+        internal static int VerifyPayloadHashes(ZipArchive archive)
+        {
+            ZipArchiveEntry manifestEntry = null;
+            Dictionary<string, ZipArchiveEntry> entriesByPath = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                string normalized = NormalizeEntryPath(entry.FullName);
+                if (normalized.Length == 0) { continue; }
+                entriesByPath[normalized] = entry;
+                if (string.Equals(normalized, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    manifestEntry = entry;
+                }
+            }
+            if (manifestEntry == null) { return 0; }
+
+            Dictionary<string, string> expectedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (Stream manifestStream = manifestEntry.Open())
+            using (StreamReader reader = new StreamReader(manifestStream))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) { continue; }
+                    if (line.Length < 66) { continue; }
+                    string expectedHash = line.Substring(0, 64);
+                    string listedPath = NormalizeEntryPath(line.Substring(66).Trim());
+                    if (listedPath.Length == 0) { continue; }
+                    expectedByPath[listedPath] = expectedHash;
+                }
+            }
+
+            int verified = 0;
+            foreach (KeyValuePair<string, string> pair in expectedByPath)
+            {
+                ZipArchiveEntry entry;
+                if (!entriesByPath.TryGetValue(pair.Key, out entry))
+                {
+                    throw new InvalidDataException("payload integrity check failed: " + pair.Key);
+                }
+                string actualHash;
+                using (Stream entryStream = entry.Open())
+                {
+                    actualHash = ComputeStreamSha256Hex(entryStream);
+                }
+                if (!string.Equals(actualHash, pair.Value, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException("payload integrity check failed: " + pair.Key);
+                }
+                verified++;
+            }
+            return verified;
         }
 
         internal static string ReadPayloadVersion(Stream payload)
@@ -250,12 +340,18 @@ namespace BlitzNoAds
 
             using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
             {
+                VerifyPayloadHashes(archive);
                 int total = archive.Entries.Count;
                 int done = 0;
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
                     if (entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
                         entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(NormalizeEntryPath(entry.FullName), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }

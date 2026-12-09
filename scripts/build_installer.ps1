@@ -34,6 +34,28 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     }
 }
 
+if ($Version -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z-\.]+)?$') {
+    throw "Invalid version '$Version': expected MAJOR.MINOR.PATCH with optional -/+ suffix."
+}
+
+function Get-NormalizedPathForCompare([string]$PathValue) {
+    $fullPath = [System.IO.Path]::GetFullPath($PathValue)
+    $pathRoot = [System.IO.Path]::GetPathRoot($fullPath)
+    if ($fullPath.Length -gt $pathRoot.Length) {
+        $fullPath = $fullPath.TrimEnd('\', '/')
+    }
+    return $fullPath
+}
+
+$resolvedOutDir = Get-NormalizedPathForCompare $OutDir
+$resolvedRepo = Get-NormalizedPathForCompare $repo
+$filesystemRoot = Get-NormalizedPathForCompare ([System.IO.Path]::GetPathRoot($resolvedOutDir))
+if ([string]::Equals($resolvedOutDir, $resolvedRepo, [System.StringComparison]::OrdinalIgnoreCase) -or
+    [string]::Equals($resolvedOutDir, $filesystemRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Invalid OutDir '$OutDir': refusing to use the repo root or filesystem root as the build output directory."
+}
+$OutDir = $resolvedOutDir
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 # --- locate csc --------------------------------------------------------------
@@ -139,6 +161,31 @@ Get-ChildItem -Path (Join-Path $stage 'scripts') -Directory -Filter '__pycache__
 $stageWrapperDir = Join-Path $stage 'wrapper'
 New-Item -ItemType Directory -Force -Path $stageWrapperDir | Out-Null
 Copy-Item -LiteralPath $wrapperExe -Destination $stageWrapperDir -Force
+
+# Payload integrity manifest: every staged file except the manifest itself.
+$stageFullPath = [System.IO.Path]::GetFullPath($stage)
+$manifestPath = Join-Path $stage 'SHA256SUMS.txt'
+$manifestEntries = @()
+foreach ($stagedFile in @(Get-ChildItem -LiteralPath $stage -File -Recurse)) {
+    if ([string]::Equals($stagedFile.FullName, $manifestPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        continue
+    }
+    $relativePath = $stagedFile.FullName.Substring($stageFullPath.Length).TrimStart('\', '/') -replace '\\', '/'
+    $manifestEntries += [PSCustomObject]@{
+        Hash         = (Get-Sha256Hex $stagedFile.FullName).ToLowerInvariant()
+        RelativePath = $relativePath
+    }
+}
+$manifestEntries = @($manifestEntries | Sort-Object -Property RelativePath)
+$manifestLines = @($manifestEntries | ForEach-Object { "$($_.Hash)  $($_.RelativePath)" })
+$manifestContent = ''
+if ($manifestLines.Count -gt 0) {
+    $manifestContent = ($manifestLines -join "`r`n") + "`r`n"
+}
+[System.IO.File]::WriteAllText(
+    $manifestPath, $manifestContent,
+    (New-Object System.Text.UTF8Encoding $false))
+Write-Host "SHA256SUMS.txt: $($manifestEntries.Count) files"
 
 $zip = Join-Path $OutDir 'payload.zip'
 if (Test-Path -LiteralPath $zip) {

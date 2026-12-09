@@ -7,6 +7,7 @@ Skipped when the in-box .NET Framework csc.exe is unavailable.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -90,11 +91,35 @@ class InstallerBuildTests(unittest.TestCase):
             ):
                 self.assertIn(expected, names)
             self.assertIn("version.txt", names)
+            self.assertIn("SHA256SUMS.txt", names)
             with zipfile.ZipFile(payload) as archive:
                 self.assertEqual(
                     archive.read("version.txt").decode("utf-8").strip(),
                     _project_version(),
                 )
+                actual_by_normalized = {
+                    name.replace("\\", "/"): name for name in archive.namelist()
+                }
+                manifest_text = archive.read(actual_by_normalized["SHA256SUMS.txt"]).decode(
+                    "utf-8"
+                )
+                listed = {}
+                for line in manifest_text.splitlines():
+                    if not line.strip():
+                        continue
+                    expected_hash, listed_path = line.split("  ", 1)
+                    listed_path = listed_path.replace("\\", "/")
+                    listed[listed_path] = expected_hash.strip()
+                self.assertNotIn("SHA256SUMS.txt", listed)
+                self.assertGreater(len(listed), 0)
+                for listed_path, expected_hash in listed.items():
+                    self.assertIn(listed_path, actual_by_normalized)
+                    entry_bytes = archive.read(actual_by_normalized[listed_path])
+                    self.assertEqual(
+                        hashlib.sha256(entry_bytes).hexdigest().lower(),
+                        expected_hash.lower(),
+                        listed_path,
+                    )
 
             dry = _run([exe, "--dry-run"], timeout=60)
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
@@ -103,6 +128,7 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertIn("app", dry.stdout)
             self.assertIn("payload entries", dry.stdout)
             self.assertIn("payload version: " + _project_version(), dry.stdout)
+            self.assertIn("payload integrity: OK", dry.stdout)
 
             # --silent must skip every prompt; with --dry-run it returns at once.
             silent_dry = _run(
