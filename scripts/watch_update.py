@@ -45,16 +45,37 @@ sys.path.insert(0, HERE)
 
 from logutil import rotate_log  # noqa: E402
 
-ASAR = os.path.join(
-    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "resources", "app.asar"
-)
-EXE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "Blitz.exe")
-APP_LOG = os.path.join(os.environ.get("APPDATA", ""), "Blitz", "app.log")
 PAC_URL = os.path.join(ROOT, "build", "blitz-pac-url.txt")
 STATE = os.path.join(ROOT, "build", ".state.json")
 WATCH_LOG = os.path.join(ROOT, "build", "update-watch.log")
 
-NO_UPDATE = ("is not available", "not available (latest version", "checking for update failed")
+
+def _env_path(env_name: str, *parts: str) -> str:
+    """Build a path from an env var resolved at call time.
+
+    A missing env var yields an absolute sentinel path that does not exist, so
+    callers report "not found" instead of silently using a cwd-relative path.
+    """
+    base = os.environ.get(env_name)
+    if not base:
+        base = os.path.join(os.path.abspath(os.sep), "%s-unset" % env_name)
+    return os.path.join(base, *parts)
+
+
+def default_asar_path() -> str:
+    return _env_path("LOCALAPPDATA", "Programs", "Blitz", "resources", "app.asar")
+
+
+def default_exe_path() -> str:
+    return _env_path("LOCALAPPDATA", "Programs", "Blitz", "Blitz.exe")
+
+
+def default_app_log_path() -> str:
+    return _env_path("APPDATA", "Blitz", "app.log")
+
+
+# "checking for update failed" is ambiguous (transient), not a definitive none.
+NO_UPDATE = ("is not available", "not available (latest version")
 UPDATE_FOUND = ("found version", "downloading update", "update downloaded", "update available", "new version")
 
 # One CIM query, same output shape as diagnose.PS_QUERY so the parser is shared.
@@ -65,7 +86,7 @@ $p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction Silen
     Select-Object -First 1
 if (-not $p) { Write-Output 'NONE'; exit 0 }
 Write-Output ('PID: ' + $p.ProcessId)
-Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'))
+Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
 Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
 """
 
@@ -81,31 +102,48 @@ def log(message: str) -> None:
 
 
 def read_since(path: str, offset: int) -> tuple[list[str], int]:
-    """Return appended lines and the new offset. Handles log rotation."""
+    """Return complete appended lines and the new offset.
+
+    An unterminated trailing line is held back: the offset advances only past
+    the last newline, so a verdict split across two reads is matched once the
+    rest arrives. Rotation still restarts from zero.
+    """
     try:
         size = os.path.getsize(path)
     except OSError:
         return [], offset
     if size < offset:
         offset = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(path, "rb") as fh:
         fh.seek(offset)
         chunk = fh.read()
-        offset = fh.tell()
-    return chunk.splitlines(), offset
+    newline = chunk.rfind(b"\n")
+    if newline < 0:
+        return [], offset
+    complete = chunk[: newline + 1]
+    return complete.decode("utf-8", errors="replace").splitlines(), offset + len(complete)
 
 
 def classify(lines: list[str]) -> str | None:
+    """Return the verdict for one chunk of log lines.
+
+    Every line is examined: "update" outranks a "none" seen anywhere in the
+    same chunk. "checking for update failed" is ignored, not treated as a
+    definitive no-update.
+    """
+    verdict = None
     for line in lines:
         low = line.lower()
         if any(marker in low for marker in UPDATE_FOUND):
             return "update"
         if any(marker in low for marker in NO_UPDATE):
-            return "none"
-    return None
+            verdict = "none"
+    return verdict
 
 
-def installed_version(asar_path: str = ASAR) -> str | None:
+def installed_version(asar_path: str | None = None) -> str | None:
+    if asar_path is None:
+        asar_path = default_asar_path()
     try:
         from sync_pac import blitz_version
 
@@ -177,17 +215,18 @@ def clear_cache() -> None:
 
 
 def launch_with_pac() -> None:
+    exe = default_exe_path()
     try:
         with open(PAC_URL, encoding="ascii") as fh:
             url = fh.read().strip()
     except OSError as exc:
         log("cannot read PAC URL: %s" % exc)
         return
-    if not os.path.exists(EXE):
-        log("Blitz.exe missing: %s" % EXE)
+    if not os.path.exists(exe):
+        log("Blitz.exe missing: %s" % exe)
         return
     subprocess.Popen(
-        [EXE, '--proxy-pac-url="%s"' % url, "--disable-quic"],
+        [exe, '--proxy-pac-url="%s"' % url, "--disable-quic"],
         close_fds=True,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
     )
@@ -195,12 +234,21 @@ def launch_with_pac() -> None:
 
 
 def process_age_seconds(created: str, now: float | None = None) -> float | None:
-    """Age of a process from diagnose's local-time CREATED stamp, or None."""
+    """Age of a process from the CREATED stamp, or None.
+
+    The CIM query now formats the timestamp invariant ISO; legacy space-
+    separated stamps are still accepted.
+    """
     if not created:
         return None
-    try:
-        started = time.mktime(time.strptime(created, "%Y-%m-%d %H:%M:%S"))
-    except (ValueError, OverflowError):
+    started = None
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            started = time.mktime(time.strptime(created, fmt))
+            break
+        except (ValueError, OverflowError):
+            continue
+    if started is None:
         return None
     return max(0.0, (time.time() if now is None else now) - started)
 
@@ -343,8 +391,8 @@ def session_watch(
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asar", default=ASAR)
-    ap.add_argument("--log", default=APP_LOG)
+    ap.add_argument("--asar", default=None)
+    ap.add_argument("--log", default=None)
     ap.add_argument("--since-bytes", type=int, default=0)
     ap.add_argument("--boot-seconds", type=int, default=150)
     ap.add_argument("--update-seconds", type=int, default=1800)
@@ -360,6 +408,11 @@ def main() -> int:
 
     if args.disable:
         return 0
+
+    if args.asar is None:
+        args.asar = default_asar_path()
+    if args.log is None:
+        args.log = default_app_log_path()
 
     started_version = installed_version(args.asar)
     if not started_version:

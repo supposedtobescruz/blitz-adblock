@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -240,6 +241,26 @@ class ProcessAgeTests(unittest.TestCase):
 
     def test_unparsable_stamp_is_unknown(self):
         self.assertIsNone(watch_update.process_age_seconds("not a date"))
+
+    def test_iso_t_stamp_parses(self):
+        created = "2026-12-08T10:00:00"
+        now = time.mktime(time.strptime(created, "%Y-%m-%dT%H:%M:%S")) + 90
+        self.assertAlmostEqual(
+            watch_update.process_age_seconds(created, now=now), 90.0, places=3
+        )
+
+    def test_legacy_space_stamp_still_parses(self):
+        created = "2026-12-08 10:00:00"
+        now = time.mktime(time.strptime(created, "%Y-%m-%d %H:%M:%S")) + 90
+        self.assertAlmostEqual(
+            watch_update.process_age_seconds(created, now=now), 90.0, places=3
+        )
+
+
+class CimSnippetTests(unittest.TestCase):
+    def test_created_stamp_is_invariant_iso(self):
+        self.assertIn("InvariantCulture", watch_update.PS_MAIN_PROCESS)
+        self.assertIn("yyyy-MM-ddTHH:mm:ss", watch_update.PS_MAIN_PROCESS)
 
 
 if __name__ == "__main__":

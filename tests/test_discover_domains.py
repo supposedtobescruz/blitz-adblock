@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -129,6 +130,45 @@ class CollectTests(unittest.TestCase):
         self.assertTrue(discover_domains._suffix_match("cdn.blitz.gg", allowlist))
         self.assertTrue(discover_domains._suffix_match("championselect.net", allowlist))
         self.assertFalse(discover_domains._suffix_match("blitz.gg.evil.com", allowlist))
+
+
+class WalBackupTests(unittest.TestCase):
+    def test_online_backup_includes_wal_pages_while_writer_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "Cookies")
+            dst = os.path.join(tmp, "snapshot", "Cookies")
+            os.makedirs(os.path.dirname(dst))
+            writer = sqlite3.connect(src)
+            try:
+                writer.execute("pragma journal_mode=wal")
+                writer.execute("pragma wal_autocheckpoint=0")
+                writer.execute("create table cookies (host_key text)")
+                writer.executemany(
+                    "insert into cookies (host_key) values (?)",
+                    [(".adrta.com",), (".adrta.com",), (".walonly.example",)],
+                )
+                writer.commit()
+                # Keep the writer open so committed pages stay in the -wal file.
+                self.assertTrue(os.path.exists(src + "-wal"))
+                discover_domains.copy_cookies_db(src, dst)
+            finally:
+                writer.close()
+            counts = discover_domains.collect_cookie_hosts(dst)
+        self.assertEqual(counts["adrta.com"], 2)
+        self.assertEqual(counts["walonly.example"], 1)
+
+
+class DefaultPathTests(unittest.TestCase):
+    def test_missing_appdata_is_not_cwd_relative(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("APPDATA", None)
+            path = discover_domains.default_cookies_path()
+        self.assertTrue(os.path.isabs(path))
+        self.assertFalse(os.path.exists(path))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(discover_domains.DiscoveryError) as ctx:
+                discover_domains.copy_cookies_db(path, os.path.join(tmp, "Cookies"))
+        self.assertIn("not found", str(ctx.exception))
 
 
 class ClassifyTests(unittest.TestCase):

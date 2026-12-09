@@ -3,7 +3,8 @@
 
 Reads (all read-only):
   * the Chromium cookie database at ``%APPDATA%\\Blitz\\Network\\Cookies``
-    (copied to a temporary directory first so a running Blitz is never touched),
+    (snapshotted with the SQLite online backup API so WAL pages are included
+    and a running Blitz is never touched),
   * an optional netlog (``build/verify-netlog.json`` by default),
   * the current ``domains.txt`` via ``make_pac.load_domains``,
   * optional EasyList / EasyPrivacy files for an upstream corroboration flag.
@@ -28,7 +29,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -42,10 +42,25 @@ sys.path.insert(0, HERE)
 
 import make_pac  # noqa: E402
 
-APPDATA = os.environ.get("APPDATA", "")
-DEFAULT_COOKIES = os.path.join(APPDATA, "Blitz", "Network", "Cookies")
 DEFAULT_NETLOG = os.path.join(ROOT, "build", "verify-netlog.json")
 DEFAULT_DOMAINS = os.path.join(ROOT, "domains.txt")
+
+
+def _env_path(env_name: str, *parts: str) -> str:
+    """Build a path from an env var resolved at call time.
+
+    A missing env var yields an absolute sentinel path that does not exist, so
+    callers report "not found" instead of silently reading a cwd-relative path.
+    """
+    base = os.environ.get(env_name)
+    if not base:
+        base = os.path.join(os.path.abspath(os.sep), "%s-unset" % env_name)
+    return os.path.join(base, *parts)
+
+
+def default_cookies_path() -> str:
+    return _env_path("APPDATA", "Blitz", "Network", "Cookies")
+
 
 # Blitz data partners and infrastructure. Never propose these as ad domains.
 BUILTIN_ALLOWLIST = (
@@ -105,20 +120,42 @@ def _suffix_match(host: str, entries) -> bool:
 
 
 def copy_cookies_db(src: str, dst: str, attempts: int = COPY_ATTEMPTS) -> None:
-    """Copy the cookie DB with a bounded retry; Blitz may briefly lock it."""
+    """Snapshot the cookie DB with the SQLite online backup API.
+
+    A plain file copy misses pages still in the ``-wal`` sidecar while Blitz is
+    running; the backup API reads a consistent snapshot through a read-only
+    source connection instead. Bounded retry because Blitz may briefly lock it.
+    """
     if not os.path.exists(src):
         raise DiscoveryError(
             "cookies database not found: %s (is Blitz installed?)" % src
         )
+    uri = Path(src).resolve().as_uri() + "?mode=ro"
     last_error = None
     for attempt in range(attempts):
+        src_con = None
+        dst_con = None
         try:
-            shutil.copy2(src, dst)
+            src_con = sqlite3.connect(uri, uri=True, timeout=5)
+            dst_con = sqlite3.connect(dst)
+            src_con.backup(dst_con)
+            dst_con.commit()
             return
-        except OSError as exc:
+        except sqlite3.Error as exc:
             last_error = exc
             if attempt + 1 < attempts:
                 time.sleep(COPY_RETRY_DELAY)
+        finally:
+            for con in (dst_con, src_con):
+                if con is not None:
+                    try:
+                        con.close()
+                    except sqlite3.Error:
+                        pass
+    try:
+        os.remove(dst)
+    except OSError:
+        pass
     raise DiscoveryError(
         "could not copy cookies database %s after %d attempts: %s"
         % (src, attempts, last_error)
@@ -450,7 +487,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="Discover ad domains from Blitz cookies/netlog; never edits domains.txt."
     )
-    ap.add_argument("--cookies", default=DEFAULT_COOKIES, help="cookie DB path")
+    ap.add_argument("--cookies", default=None, help="cookie DB path (default: %%APPDATA%%\\Blitz\\Network\\Cookies)")
     ap.add_argument(
         "--netlog", default=None, help="netlog path (default: build/verify-netlog.json)"
     )
@@ -468,13 +505,14 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     try:
+        cookies_path = args.cookies or default_cookies_path()
         domains = load_domain_set(args.domains)
         allowlist = load_allowlist(args.allowlist)
         upstream, upstream_loaded = _resolve_upstream(args)
 
         with tempfile.TemporaryDirectory(prefix="blitz-discover-") as tmp:
             db_copy = os.path.join(tmp, "Cookies")
-            copy_cookies_db(args.cookies, db_copy)
+            copy_cookies_db(cookies_path, db_copy)
             cookie_counts = collect_cookie_hosts(db_copy)
 
         netlog_path = args.netlog

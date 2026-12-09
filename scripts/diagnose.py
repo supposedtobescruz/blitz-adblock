@@ -27,14 +27,29 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 
-DEFAULT_ASAR = os.path.join(
-    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "resources", "app.asar"
-)
-DEFAULT_EXE = os.path.join(
-    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "Blitz.exe"
-)
 DEFAULT_BUILD = os.path.join(ROOT, "build")
 DEFAULT_DOMAINS = os.path.join(ROOT, "domains.txt")
+
+
+def _env_path(env_name: str, *parts: str) -> str:
+    """Build a path from an env var resolved at call time.
+
+    A missing env var yields an absolute sentinel path that does not exist, so
+    callers report "missing" instead of silently using a cwd-relative path.
+    """
+    base = os.environ.get(env_name)
+    if not base:
+        base = os.path.join(os.path.abspath(os.sep), "%s-unset" % env_name)
+    return os.path.join(base, *parts)
+
+
+def default_asar_path() -> str:
+    return _env_path("LOCALAPPDATA", "Programs", "Blitz", "resources", "app.asar")
+
+
+def default_exe_path() -> str:
+    return _env_path("LOCALAPPDATA", "Programs", "Blitz", "Blitz.exe")
+
 
 TAIL_BYTES = 65536
 TAIL_LINES = 5
@@ -48,7 +63,7 @@ $p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction Silen
     Select-Object -First 1
 if (-not $p) { Write-Output 'NONE'; exit 0 }
 Write-Output ('PID: ' + $p.ProcessId)
-Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss'))
+Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
 Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url'))
 Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server'))
 """
@@ -206,6 +221,19 @@ def collect_running(text: str | None) -> list[str]:
     return lines
 
 
+def _count_state_entries(state: dict, key: str) -> tuple[int, str | None]:
+    """Return (count, note). A non-list value is unknown, never a crash."""
+    value = state.get(key)
+    if value is None:
+        return 0, None
+    if isinstance(value, list):
+        return len(value), None
+    return 0, "%s: unknown (unexpected type %s, expected a list)" % (
+        key,
+        type(value).__name__,
+    )
+
+
 def collect_wiring(build_dir: str) -> list[str]:
     lines = ["== Wiring =="]
     state_path = os.path.join(build_dir, "wiring-state.json")
@@ -215,12 +243,21 @@ def collect_wiring(build_dir: str) -> list[str]:
         try:
             with open(state_path, encoding="utf-8") as fh:
                 state = json.load(fh)
-            shortcuts = len(state.get("shortcuts") or [])
-            run_values = len(state.get("runValues") or [])
-            lines.append(
-                "  state: %s (%d shortcuts, %d Run values)"
-                % (state_path, shortcuts, run_values)
-            )
+            if not isinstance(state, dict):
+                lines.append(
+                    "  state: %s (unreadable: top-level JSON is %s, expected object)"
+                    % (state_path, type(state).__name__)
+                )
+            else:
+                shortcuts, shortcut_note = _count_state_entries(state, "shortcuts")
+                run_values, run_note = _count_state_entries(state, "runValues")
+                lines.append(
+                    "  state: %s (%d shortcuts, %d Run values)"
+                    % (state_path, shortcuts, run_values)
+                )
+                for note in (shortcut_note, run_note):
+                    if note:
+                        lines.append("  note: %s" % note)
         except (OSError, ValueError) as exc:
             lines.append("  state: %s (unreadable: %s)" % (state_path, _short_error(exc)))
     lines.append(
@@ -261,14 +298,17 @@ def main() -> int:
     )
     ap.add_argument("--build-dir", default=DEFAULT_BUILD)
     ap.add_argument("--domains", default=DEFAULT_DOMAINS)
-    ap.add_argument("--asar", default=DEFAULT_ASAR)
-    ap.add_argument("--exe", default=DEFAULT_EXE)
+    ap.add_argument("--asar", default=None)
+    ap.add_argument("--exe", default=None)
     ap.add_argument("--timeout", type=float, default=15.0)
     args = ap.parse_args()
 
+    asar = args.asar if args.asar is not None else default_asar_path()
+    exe = args.exe if args.exe is not None else default_exe_path()
+
     build_dir = os.path.abspath(args.build_dir)
     sections = [
-        collect_blitz(args.exe, args.asar),
+        collect_blitz(exe, asar),
         collect_pac(build_dir, args.domains),
         collect_running(query_main_process(args.timeout)),
         collect_wiring(build_dir),

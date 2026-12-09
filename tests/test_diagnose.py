@@ -42,6 +42,12 @@ RUNNING_WITH_PAC = (
     "PAC: True\n"
     "SERVER: False\n"
 )
+RUNNING_WITH_PAC_ISO = (
+    "PID: 4242\n"
+    "CREATED: 2026-12-08T10:00:00\n"
+    "PAC: True\n"
+    "SERVER: False\n"
+)
 RUNNING_WITHOUT_PAC = (
     "PID: 4243\n"
     "CREATED: 2026-12-08 10:01:00\n"
@@ -62,8 +68,15 @@ class ParseMainProcessTests(unittest.TestCase):
         info = diagnose.parse_main_process(RUNNING_WITH_PAC)
         self.assertIsNotNone(info)
         self.assertEqual(info["pid"], 4242)
+        self.assertEqual(info["created"], "2026-12-08 10:00:00")
         self.assertTrue(info["has_pac"])
         self.assertFalse(info["has_proxy_server"])
+
+    def test_running_with_iso_created_stamp(self):
+        info = diagnose.parse_main_process(RUNNING_WITH_PAC_ISO)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["created"], "2026-12-08T10:00:00")
+        self.assertTrue(info["has_pac"])
 
     def test_running_without_pac(self):
         info = diagnose.parse_main_process(RUNNING_WITHOUT_PAC)
@@ -177,6 +190,23 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("2 shortcuts, 1 Run values", out)
         self.assertIn("retarget_shortcuts.ps1 -DryRun", out)
 
+    def test_collect_wiring_wrong_type_is_unknown_not_a_crash(self):
+        self._write(
+            os.path.join(self.build, "wiring-state.json"),
+            json.dumps({"shortcuts": 5, "runValues": "nope"}),
+        )
+        out = "\n".join(diagnose.collect_wiring(self.build))
+        self.assertIn("0 shortcuts, 0 Run values", out)
+        self.assertIn("note:", out)
+        self.assertIn("shortcuts: unknown", out)
+        self.assertIn("runValues: unknown", out)
+
+    def test_collect_wiring_non_object_json_is_unreadable(self):
+        self._write(os.path.join(self.build, "wiring-state.json"), "[1, 2, 3]")
+        out = "\n".join(diagnose.collect_wiring(self.build))
+        self.assertIn("unreadable", out)
+        self.assertIn("expected object", out)
+
     def test_main_prints_sections_with_injected_process(self):
         build_asar(self.asar, "1.2.3")
         self._write(self.exe, "exe")
@@ -258,6 +288,23 @@ class TailLinesTests(unittest.TestCase):
     def test_missing_file_returns_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(diagnose.tail_lines(os.path.join(tmp, "nope.log")), [])
+
+
+class DefaultPathTests(unittest.TestCase):
+    def test_missing_localappdata_is_absolute_and_missing(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LOCALAPPDATA", None)
+            asar = diagnose.default_asar_path()
+            exe = diagnose.default_exe_path()
+        for path in (asar, exe):
+            self.assertTrue(os.path.isabs(path))
+            self.assertFalse(os.path.exists(path))
+
+
+class CimSnippetTests(unittest.TestCase):
+    def test_created_stamp_is_invariant_iso(self):
+        self.assertIn("InvariantCulture", diagnose.PS_QUERY)
+        self.assertIn("yyyy-MM-ddTHH:mm:ss", diagnose.PS_QUERY)
 
 
 if __name__ == "__main__":
