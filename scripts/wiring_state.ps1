@@ -60,8 +60,15 @@ function Load-WiringState {
             return (New-WiringState)
         }
         $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-        if ($null -eq $parsed) {
-            return (New-WiringState)
+        if ($null -eq $parsed -or $parsed -isnot [pscustomobject]) {
+            throw "wiring state top-level JSON is not an object: $Path"
+        }
+        foreach ($field in @('shortcuts', 'runValues')) {
+            $prop = $parsed.PSObject.Properties[$field]
+            if ($null -ne $prop -and $null -ne $prop.Value -and
+                $prop.Value -isnot [array] -and $prop.Value -isnot [pscustomobject]) {
+                throw "wiring state field '$field' has wrong type: $Path"
+            }
         }
         return [pscustomobject]@{
             version   = 1
@@ -141,10 +148,10 @@ function Close-WiringStateLock {
         try { $stream.Dispose() }
         catch { Write-Verbose "lock dispose failed: $($_.Exception.Message)" }
     }
-    # Best effort: another waiter may hold the file, in which case it is left
-    # for its own close to remove. OpenOrCreate makes a stale file harmless
-    # either way.
-    Remove-Item -LiteralPath $Lock.Path -Force -ErrorAction SilentlyContinue
+    # The lock file is deliberately left in place: deleting it here would let
+    # a waiter create a fresh lock file in the dispose-to-delete window,
+    # breaking mutual exclusion. An empty .lock file is harmless; the next
+    # OpenOrCreate reuses it.
 }
 
 function Write-WiringStateFile {

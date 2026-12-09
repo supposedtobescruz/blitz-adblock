@@ -209,6 +209,21 @@ class HostsScriptTests(unittest.TestCase):
         self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
         self.assertEqual(_read_bytes(self.hosts), original)
 
+    def test_utf16le_hosts_roundtrip(self) -> None:
+        original = b"\xff\xfe" + USER_HOSTS.encode("utf-16-le")
+        _write_bytes(self.hosts, original)
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        data = _read_bytes(self.hosts)
+        self.assertTrue(data.startswith(b"\xff\xfe"), "UTF-16LE BOM was dropped")
+        text = data[2:].decode("utf-16-le")
+        self.assertTrue(text.startswith(USER_HOSTS))
+        self.assertIn(BEGIN, text)
+        self.assertIn("café münchen", text)
+        reverted = self._revert()
+        self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
+        self.assertEqual(_read_bytes(self.hosts), original)
+
     def test_touched_scripts_parse_without_errors(self) -> None:
         script = os.path.join(self.tmp, "parse.ps1")
         quoted = ", ".join(

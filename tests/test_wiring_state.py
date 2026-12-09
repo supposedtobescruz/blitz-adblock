@@ -197,11 +197,9 @@ class WiringStateConcurrencyTests(unittest.TestCase):
             self.assertEqual(saved, expected, "lost entries: %r" % (expected - saved))
             self.assertEqual(len(state["shortcuts"]), 8)
 
-            leftovers = [
-                name
-                for name in os.listdir(tmp)
-                if ".tmp-" in name or name.endswith(".lock")
-            ]
+            # .lock file intentionally remains (deleted-lock race); only
+            # temp state files must be gone.
+            leftovers = [name for name in os.listdir(tmp) if ".tmp-" in name]
             self.assertEqual(leftovers, [])
 
 
@@ -236,6 +234,38 @@ class WiringResilienceTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("FAILED", result.stdout)
             self.assertIn("corrupt", (result.stdout + result.stderr).lower())
+            after = _read_shortcut(lnk)
+            self.assertEqual(_canonical(after["TargetPath"]), _canonical(original["TargetPath"]))
+            self.assertEqual(after["Arguments"], original["Arguments"])
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_wrong_shape_state_aborts_retarget_without_touching_shortcut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, fake_exe = _make_fake_blitz(tmp)
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            _create_shortcut(lnk, fake_exe, "--autostart", os.path.dirname(fake_exe), "orig")
+            original = _read_shortcut(lnk)
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            with open(state_path, "w", encoding="utf-8") as fh:
+                fh.write('{"shortcuts": 123, "runValues": []}')
+
+            result = _ps_script(
+                RETARGET,
+                [
+                    "-Base",
+                    SCRIPTS,
+                    "-ShortcutDirs",
+                    shortcuts_dir,
+                    "-StatePath",
+                    state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("FAILED", result.stdout)
             after = _read_shortcut(lnk)
             self.assertEqual(_canonical(after["TargetPath"]), _canonical(original["TargetPath"]))
             self.assertEqual(after["Arguments"], original["Arguments"])

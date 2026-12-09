@@ -57,6 +57,14 @@ function Get-HostsFileData {
         $encoding = [System.Text.UTF8Encoding]::new($true)
         $text = $encoding.GetString($bytes, 3, $bytes.Length - 3)
     }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        $encoding = [System.Text.Encoding]::Unicode
+        $text = $encoding.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        $encoding = [System.Text.Encoding]::BigEndianUnicode
+        $text = $encoding.GetString($bytes, 2, $bytes.Length - 2)
+    }
     else {
         $encoding = [System.Text.Encoding]::Default
         $text = $encoding.GetString($bytes)
@@ -153,7 +161,9 @@ try {
 
     Set-HostsFileContent -Path $HostsPath -Lines $kept -Encoding $hosts.Encoding -NewLine $hosts.NewLine
 
-    if ($HostsPath -eq $defaultHostsPath) {
+    $isSystemHosts = $false
+try { $isSystemHosts = ([System.IO.Path]::GetFullPath($HostsPath) -ieq [System.IO.Path]::GetFullPath($defaultHostsPath)) } catch { $isSystemHosts = ($HostsPath -eq $defaultHostsPath) }
+if ($isSystemHosts) {
         ipconfig /flushdns | Out-Null
     }
 
