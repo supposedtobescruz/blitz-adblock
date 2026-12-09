@@ -230,10 +230,10 @@ def shield_only_emblem(size):
         emo = Image.open(emoji_path).convert("RGBA").resize((esz, esz), Image.LANCZOS)
         # soft black shadow directly behind the emoji (silhouette, slight offset)
         shadow = Image.new("RGBA", (esz, esz), (0, 0, 0, 255))
-        shadow.putalpha(emo.split()[3].point(lambda a: int(a * 0.78)))
-        shadow = shadow.filter(ImageFilter.GaussianBlur(max(3, esz // 20)))
+        shadow.putalpha(emo.split()[3].point(lambda a: 0 if a < 110 else min(230, int((a - 110) * 1.1))))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(max(3, esz // 16)))
         ex, ey = int(size / 2 - esz / 2), int(size * 0.47)
-        layer.alpha_composite(shadow, (ex + max(2, esz // 48), ey + max(2, esz // 40)))
+        layer.alpha_composite(shadow, (ex + max(3, esz // 24), ey + max(4, esz // 20)))
         layer.alpha_composite(emo, (ex, ey))
     else:
         try:
