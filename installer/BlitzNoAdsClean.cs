@@ -11,6 +11,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using Microsoft.Win32;
 using System.Threading;
@@ -106,6 +107,14 @@ namespace BlitzNoAds
 
             if (dryRun)
             {
+                if (HasEmbeddedUninstallResources())
+                {
+                    Console.WriteLine("embedded uninstall: available");
+                }
+                else
+                {
+                    Console.WriteLine("embedded uninstall: missing (continuing with direct steps only)");
+                }
                 Console.WriteLine("done (dry run, nothing changed)");
                 return 0;
             }
@@ -135,11 +144,16 @@ namespace BlitzNoAds
 
             List<string> failures = new List<string>();
 
-            // (1) Run the recorded uninstall script when the extracted app is present.
+            // (1) Run the recorded uninstall script when the extracted app is
+            // present; otherwise fall back to the embedded copies so wiring is
+            // restored even when the app folder was already deleted. Clean has
+            // no hosts-revert prompt, so -RevertHosts is never passed here.
+            string embeddedTempRoot = null;
             try
             {
                 if (File.Exists(uninstallScript))
                 {
+                    ReportOk("using installed uninstall.ps1: " + uninstallScript);
                     int code = RunUninstall(uninstallScript, appDir);
                     if (code == 0)
                     {
@@ -150,15 +164,43 @@ namespace BlitzNoAds
                         ReportWarn("uninstall.ps1 exited with code " + code + "; continuing");
                     }
                 }
+                else if (!HasEmbeddedUninstallResources())
+                {
+                    ReportWarn("embedded uninstall scripts not available; continuing with direct steps only");
+                }
                 else
                 {
-                    ReportOk("uninstall.ps1 not present; skipped");
+                    embeddedTempRoot = Path.Combine(
+                        Path.GetTempPath(),
+                        "BlitzNoAds-Clean-" + Guid.NewGuid().ToString("N"));
+                    string embeddedScriptsDir = Path.Combine(embeddedTempRoot, "scripts");
+                    Directory.CreateDirectory(embeddedScriptsDir);
+                    WriteEmbeddedResource("UninstallPs1", Path.Combine(embeddedScriptsDir, "uninstall.ps1"));
+                    WriteEmbeddedResource("WiringStatePs1", Path.Combine(embeddedScriptsDir, "wiring_state.ps1"));
+                    WriteEmbeddedResource("HostsRevertPs1", Path.Combine(embeddedScriptsDir, "hosts_revert.ps1"));
+                    string embeddedScript = Path.Combine(embeddedScriptsDir, "uninstall.ps1");
+                    string statePath = Path.Combine(Path.Combine(appDir, "build"), "wiring-state.json");
+                    ReportOk("using embedded uninstall.ps1: " + embeddedScript);
+                    string extraArgs = "-Base \"" + embeddedScriptsDir + "\" -StatePath \"" + statePath + "\"";
+                    int code = RunUninstall(embeddedScript, embeddedScriptsDir, extraArgs);
+                    if (code == 0)
+                    {
+                        ReportOk("embedded uninstall.ps1 finished");
+                    }
+                    else
+                    {
+                        ReportWarn("embedded uninstall.ps1 exited with code " + code + "; continuing");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 ReportFail("uninstall.ps1: " + ex.Message);
                 failures.Add("uninstall.ps1: " + ex.Message);
+            }
+            finally
+            {
+                DeleteTempDirQuiet(embeddedTempRoot);
             }
 
             // (2) Remove only IFEO Debugger values that point at BlitzNoAds.
@@ -221,7 +263,80 @@ namespace BlitzNoAds
             Console.WriteLine("[fail] " + message);
         }
 
+        private static bool HasEmbeddedUninstallResources()
+        {
+            string[] names = Assembly.GetExecutingAssembly().GetManifestResourceNames();
+            string[] required = new string[] { "UninstallPs1", "WiringStatePs1", "HostsRevertPs1" };
+            for (int i = 0; i < required.Length; i++)
+            {
+                bool found = false;
+                for (int j = 0; j < names.Length; j++)
+                {
+                    if (string.Equals(names[j], required[i], StringComparison.Ordinal))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void WriteEmbeddedResource(string resourceName, string targetPath)
+        {
+            using (Stream input = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+            {
+                if (input == null)
+                {
+                    throw new InvalidOperationException("embedded resource missing: " + resourceName);
+                }
+                using (FileStream output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write))
+                {
+                    input.CopyTo(output);
+                }
+            }
+        }
+
+        private static void DeleteTempDirQuiet(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return;
+            }
+            try
+            {
+                if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, true);
+                }
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    Thread.Sleep(500);
+                    if (Directory.Exists(path))
+                    {
+                        Directory.Delete(path, true);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Best effort only; a leftover temp folder is harmless.
+                }
+            }
+        }
+
         private static int RunUninstall(string scriptPath, string workingDirectory)
+        {
+            return RunUninstall(scriptPath, workingDirectory, null);
+        }
+
+        private static int RunUninstall(string scriptPath, string workingDirectory, string extraArguments)
         {
             string powershell = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -234,7 +349,18 @@ namespace BlitzNoAds
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = powershell;
             info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
-            info.WorkingDirectory = workingDirectory;
+            if (!string.IsNullOrEmpty(extraArguments))
+            {
+                info.Arguments += " " + extraArguments;
+            }
+            if (workingDirectory != null && Directory.Exists(workingDirectory))
+            {
+                info.WorkingDirectory = workingDirectory;
+            }
+            else
+            {
+                info.WorkingDirectory = Path.GetTempPath();
+            }
             info.UseShellExecute = false;
             info.CreateNoWindow = false;
 

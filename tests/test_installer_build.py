@@ -78,6 +78,10 @@ class InstallerBuildTests(unittest.TestCase):
             )
             self.assertTrue(os.path.isfile(clean_exe), build.stdout)
             self.assertGreater(os.path.getsize(clean_exe), 30 * 1024)
+            with open(clean_exe, "rb") as fh:
+                clean_bytes = fh.read()
+            for resource_name in (b"UninstallPs1", b"WiringStatePs1", b"HostsRevertPs1"):
+                self.assertIn(resource_name, clean_bytes)
 
             payload = os.path.join(out_dir, "payload.zip")
             self.assertTrue(os.path.isfile(payload))
@@ -148,6 +152,8 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertIn("BlitzNoAds", clean_dry.stdout)
             self.assertIn("app dir", clean_dry.stdout)
             self.assertIn("IFEO", clean_dry.stdout)
+            self.assertIn("embedded uninstall", clean_dry.stdout)
+            self.assertIn("embedded uninstall: available", clean_dry.stdout)
 
             clean_silent_dry = _run(
                 [clean_exe, "--silent", "--dry-run"],

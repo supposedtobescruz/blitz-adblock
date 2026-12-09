@@ -305,6 +305,12 @@ finally {
 if ($cleanIcon) {
     $cleanArguments += "/win32icon:$cleanIcon"
 }
+# Embedded copies let Clean restore wiring even when the installed app folder
+# was already deleted. uninstall.ps1 dot-sources wiring_state.ps1 and invokes
+# hosts_revert.ps1, so those three are the whole dependency closure.
+$cleanArguments += ('/resource:' + (Join-Path $repo 'scripts\uninstall.ps1') + ',UninstallPs1')
+$cleanArguments += ('/resource:' + (Join-Path $repo 'scripts\wiring_state.ps1') + ',WiringStatePs1')
+$cleanArguments += ('/resource:' + (Join-Path $repo 'scripts\hosts_revert.ps1') + ',HostsRevertPs1')
 $cleanArguments += $cleanSource
 Invoke-Csc $cleanArguments
 
