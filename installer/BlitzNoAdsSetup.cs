@@ -807,7 +807,6 @@ namespace BlitzNoAds
         private CardPanel MakeOptionCard(Panel parent, int y, FluentCheckBox check, string description)
         {
             CardPanel card = new CardPanel { Palette = _pal, Location = new Point(36, y), Size = new Size(548, 68) };
-            card.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             check.Location = new Point(16, 10);
             check.Size = new Size(card.Width - 32, 28);
             card.Controls.Add(check);
