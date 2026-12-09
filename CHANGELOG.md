@@ -9,7 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Self-elevating `BlitzNoAds-Setup-<version>.exe` installer (embedded payload, `scripts/install.ps1`, uninstall entry, tag-driven release workflow).
+- Self-elevating `BlitzNoAds-Setup-<version>.exe` installer (embedded payload,
+  `scripts/install.ps1`, uninstall entry, tag-driven release workflow), with a
+  Fluent GUI (brand rail, option cards, progress/done/error pages), console
+  mode, `--silent` mode, and a `--no-gui` pass-through for scripted installs.
+- IFEO update protection (#12 design): Blitz relaunches after self-update go
+  through `BlitzNoAds-Wrapper.exe`, which spawns the real app via a
+  `BlitzReal.exe` hardlink, so blocking survives Blitz updates without a
+  resident daemon. Optional at install time; remembered across updates.
+- Standalone `BlitzNoAds-Clean-<version>.exe`: embeds the uninstall scripts
+  and still cleans wiring/shortcuts when the installed app folder is missing.
+- Launcher auto-update check (#13): at launch the launcher offers a confirmed
+  download of the newest release (asset name, size, and host shown before
+  downloading) and runs it elevated/silent; `-SkipUpdateCheck` opts out.
+- Payload integrity: `SHA256SUMS` manifest generated at build time and
+  verified by Setup before extraction; verification fails closed on missing
+  manifests, path variants, and unlisted entries.
+- `scripts/install.ps1 -WhatIf` dry-run that reports every planned write
+  without touching shortcuts, registry, or hosts.
+- Release transparency: the release workflow asserts the git tag matches the
+  `pyproject.toml` version and attaches a `SHA256SUMS.txt` asset for the
+  installer binaries; a non-blocking VirusTotal scan runs on each published
+  release when the `VT_API_KEY` secret is configured.
+- Antivirus false-positive issue template, `SECURITY.md` (private
+  vulnerability reporting), `CODE_OF_CONDUCT.md`, Dependabot for GitHub
+  Actions, and `CODEOWNERS`.
+
+### Fixed
+
+- Installer security hardening: Clean removes the correct IFEO leaf key;
+  Setup extraction is stage-swap (staging directory, backup/rollback,
+  preferences preserved) instead of overwriting the running app in place;
+  silent updates honor the desktop-shortcut and update-protection choices
+  saved at GUI/console install time.
+- Auto-update download validation: asset selection binds to the release tag,
+  downloads are restricted to https GitHub hosts, the downloaded size is
+  enforced, and the installed `version.txt` is checked against the update tag
+  after install so a mismatched build cannot loop the update prompt.
+- Wrapper robustness: liveness probe for the proxy port file, no-loop
+  fallback when the real binary cannot be spawned, and atomic hardlink
+  replacement so a failed wrapper run cannot leave a stale `BlitzReal.exe`.
+- Proxy protocol hardening (opt-in mode): `Transfer-Encoding` together with
+  `Content-Length` and duplicate `Host` headers are rejected, body forwarding
+  has an absolute deadline against slow-drip clients, and IDN hostnames are
+  IDNA-encoded before blocklist matching.
+- Wiring state validation: wrongly-shaped `wiring-state.json` now aborts
+  retarget/uninstall instead of silently resetting recorded originals, and
+  the state lock file is no longer deleted on close (which raced waiters).
+- Hosts scripts: UTF-16LE/BE hosts files are detected and round-tripped in
+  their original encoding, and the DNS-flush decision compares resolved
+  paths instead of raw strings.
+- Core script fixes: diagnose/verify skip malformed state and URL entries
+  instead of crashing, `update_psl.py` validates the downloaded list before
+  replacing the vendored snapshot, and the PAC sync writes state only after
+  the marker so a failed sync cannot mark itself current.
 
 ## [0.1.0] - 2026-12-08
 

@@ -15,7 +15,8 @@
 
 **Contents:** [Why](#why) · [Features](#features) · [Quick start](#quick-start) ·
 [How it works](#how-it-works) · [Verify and diagnose](#verify-and-diagnose) ·
-[Modes](#modes) · [Caveats](#caveats) · [Docs](#docs) · [License](#license)
+[Modes](#modes) · [Caveats](#caveats) · [Docs](#docs) · [Security](#security) ·
+[License](#license)
 
 ## Why
 
@@ -34,8 +35,17 @@ load and frame-time spikes. This project targets that Blitz traffic only.
   update watcher that restarts Blitz once with the fresh PAC.
 - **Opt-in local proxy mode.** `-UseLocalProxy` routes Blitz through a small
   loopback filtering proxy that can log blocked `CONNECT` hosts; fail-closed.
-- **Installer exes.** `BlitzNoAds-Setup-0.1.0.exe` installs and patches the
-  wiring; `BlitzNoAds-Clean-0.1.0.exe` removes the install, wiring and shortcuts.
+- **Installer exes.** `BlitzNoAds-Setup-<version>.exe` (Fluent GUI or
+  `--silent`) installs and patches the wiring; `BlitzNoAds-Clean-<version>.exe`
+  removes the install, wiring and shortcuts even when the app folder is gone.
+- **Update protection.** Setup registers an IFEO redirect (on by default) so
+  Blitz relaunching itself after an update still lands in the wrapper and
+  keeps blocking, with no manual re-retargeting. The wrapper spawns the real
+  `BlitzReal.exe` hardlink next to the installed app.
+- **Auto-update check.** The launcher checks GitHub releases and offers a
+  confirmed, size/host-shown download + elevated silent install at launch
+  (`-SkipUpdateCheck` opts out); the installer choice (desktop shortcut,
+  update protection) is remembered across silent updates.
 - **Shortcut/autostart wiring.** Existing Blitz icons and the autostart `Run`
   value are routed through the launcher, with first-seen originals recorded
   so they can be restored.
@@ -64,13 +74,16 @@ load and frame-time spikes. This project targets that Blitz traffic only.
 
 ### Installer (recommended)
 
-1. Download `BlitzNoAds-Setup-0.1.0.exe` from the
+1. Download the latest `BlitzNoAds-Setup-<version>.exe` from the
    [Releases](https://github.com/supposedtobescruz/blitz-adblock/releases)
-   page (v0.1.0) and double-click it. Accept the UAC prompt — the installer
-   elevates to write the shortcut wiring.
+   page and double-click it. Accept the UAC prompt — the installer
+   elevates to write the shortcut wiring. Verify the download against
+   `SHA256SUMS.txt` on the release page when one is published.
 2. The exe is unsigned, so SmartScreen may show "Windows protected your PC".
    Choose **More info > Run anyway** only if you built it yourself or trust
-   the release source.
+   the release source. Antivirus detections on release binaries: use the
+   false-positive issue template so the exact hash and detection name are
+   tracked.
 3. It extracts the bundled app to `%LOCALAPPDATA%\BlitzNoAds\app` (no
    system-wide files), generates the PAC, retargets the existing Blitz
    shortcuts and the autostart `Run` value through `launch_noads.ps1`, and
@@ -190,11 +203,21 @@ limitations and live A/B results are in the detailed manual.
   measured, what failed and why.
 - [docs/roadmap-post-v0.1.0.md](docs/roadmap-post-v0.1.0.md) — post-v0.1.0
   research/design notes.
-- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+- [docs/av-friendly-roadmap-2026-12-09.md](docs/av-friendly-roadmap-2026-12-09.md)
+  — antivirus/SmartScreen reduction roadmap (signing decision, release
+  transparency, VirusTotal results).
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
+  [SECURITY.md](SECURITY.md)
 
 Development: stdlib-only Python under `scripts/`, hermetic `unittest` tests
 in `tests/` (`python -m unittest discover -s tests -v`); CI runs on
 `windows-latest`. See the detailed manual for the full list.
+
+## Security
+
+Report vulnerabilities privately via GitHub Security Advisories — see
+[SECURITY.md](SECURITY.md). Never paste `build\verify-netlog.json` or full
+request URLs into a public issue; share `diagnose.py` output instead.
 
 ## License
 

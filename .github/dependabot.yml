@@ -1,0 +1,14 @@
+# Keep GitHub Actions up to date. The Python runtime is stdlib-only
+# with no dependency lockfile, so only the actions ecosystem applies.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"

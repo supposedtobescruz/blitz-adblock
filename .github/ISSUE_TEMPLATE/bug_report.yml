@@ -18,6 +18,29 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How did you install blitz-adblock?
+      options:
+        - BlitzNoAds-Setup.exe installer
+        - Manual clone (scripts\make_pac / launch_noads.ps1)
+        - Release zip
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Blocking mode in use
+      options:
+        - PAC (default)
+        - Local proxy (-UseLocalProxy)
+        - Hosts (aggressive fallback)
+        - Not running / launcher itself fails
+    validations:
+      required: true
+
   - type: textarea
     id: what-happened
     attributes:
@@ -47,7 +70,7 @@ body:
         It is read-only and designed to be paste-safe.
       render: text
       placeholder: |
-        $ python scripts\diagnose.py
+        > python scripts\diagnose.py
         <paste the output here>
     validations:
       required: true
@@ -68,3 +91,11 @@ body:
       placeholder: "Windows 11 23H2, PowerShell 5.1"
     validations:
       required: true
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: "I pasted diagnose.py output only — no build\verify-netlog.json or full request URLs."
+          required: true

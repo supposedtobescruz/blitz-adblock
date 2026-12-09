@@ -100,6 +100,24 @@ starting with `#` are ignored by `scripts/make_pac.py`; inline comments are
 - Keep the PowerShell and Python PAC generators in sync; the parity test
   compares their output byte for byte.
 
+## Building the installer
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+# or, without the payload SHA256 manifest step:
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -NoManifest
+```
+
+Output (`BlitzNoAds-Setup-<version>.exe`, `BlitzNoAds-Clean-<version>.exe`,
+`BlitzNoAds-Wrapper.exe`) lands in `build\installer\`. The version comes from
+`pyproject.toml`; CI's release workflow additionally asserts that the git tag
+matches it. Never commit built binaries — releases are built from tags.
+
+## Reporting security issues
+
+Follow [SECURITY.md](SECURITY.md): report vulnerabilities privately via
+GitHub Security Advisories, and never attach `build\verify-netlog.json`.
+
 ## Refreshing the Public Suffix List
 
 The vendored snapshot is `data/public_suffix_list.dat` (MPL-2.0). Refresh it

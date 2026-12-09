@@ -13,14 +13,13 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-
 jobs:
   virustotal:
     name: VirusTotal scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Resolve release id (manual runs)
         id: rel

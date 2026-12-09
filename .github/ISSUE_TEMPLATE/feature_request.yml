@@ -27,3 +27,16 @@ body:
       description: Other approaches, workarounds, or prior art you looked at.
     validations:
       required: false
+
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Affected area
+      description: Tick everything this touches (optional, helps routing).
+      options:
+        - label: Launcher / PAC generation
+        - label: Installer (Setup/Clean/Wrapper)
+        - label: Local proxy
+        - label: Hosts mode
+        - label: Domains list
+        - label: Documentation

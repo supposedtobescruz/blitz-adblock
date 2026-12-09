@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/supposedtobescruz/blitz-adblock/security/advisories/new
+    about: Please do not open a public issue for vulnerabilities. See SECURITY.md.
+  - name: Antivirus false positive?
+    url: https://github.com/supposedtobescruz/blitz-adblock/issues/new?template=av_false_positive.yml
+    about: Defender/SmartScreen detections on release binaries have a dedicated template.
