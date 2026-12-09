@@ -15,9 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Assert tag matches pyproject version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $text = Get-Content pyproject.toml -Raw
+          if ($text -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') { throw 'pyproject version not found' }
+          $pyVersion = $Matches[1]
+          if ($tag -ne $pyVersion) { throw "tag $tag does not match pyproject version $pyVersion; bump pyproject.toml first" }
+
       - name: Build BlitzNoAds-Setup.exe
         shell: pwsh
-        run: ./scripts/build_installer.ps1 -OutDir build/installer
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: ./scripts/build_installer.ps1 -OutDir build/installer -Version $env:RELEASE_TAG.TrimStart('v')
 
       - name: Attach installer to the release
         shell: pwsh

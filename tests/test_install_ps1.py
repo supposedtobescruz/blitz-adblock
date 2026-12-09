@@ -512,6 +512,45 @@ class InstallScriptTests(unittest.TestCase):
             finally:
                 _remove_key(base_key)
 
+    def test_saved_preferences_are_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _make_payload_app(tmp)
+            base = os.path.join(app, "scripts")
+            build_dir = os.path.join(tmp, "build")
+            desktop_dir = os.path.join(tmp, "desktop")
+            os.makedirs(desktop_dir)
+            start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            blitz_dir = os.path.join(tmp, "Blitz")
+            os.makedirs(blitz_dir)
+            with open(os.path.join(blitz_dir, "Blitz.exe"), "wb"):
+                pass
+            with open(os.path.join(app, ".installer-prefs.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"desktopShortcut": false, "keepBlockingAfterUpdates": false}')
+            key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            try:
+                proc = _ps_script(
+                    INSTALL,
+                    [
+                        "-Base", base,
+                        "-BuildDir", build_dir,
+                        "-ShortcutDirs", os.path.join(tmp, "shortcuts"),
+                        "-StatePath", os.path.join(tmp, "wiring-state.json"),
+                        "-DesktopDir", desktop_dir,
+                        "-StartMenuDir", start_menu_dir,
+                        "-UninstallKeyPath", key,
+                        "-SkipAutostart",
+                        "-VersionFilePath", os.path.join(tmp, "version.txt"),
+                        "-BlitzInstallDir", blitz_dir,
+                    ],
+                    timeout=180,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("saved preference", proc.stdout)
+                self.assertFalse(os.path.exists(os.path.join(desktop_dir, "Blitz (no ads).lnk")))
+                self.assertIn("skipped (saved preference)", proc.stdout)
+            finally:
+                _remove_key(key)
+
     def test_uninstall_removes_start_menu_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")

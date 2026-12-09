@@ -27,9 +27,9 @@ CSC_CANDIDATES = [
 CSC = next((path for path in CSC_CANDIDATES if os.path.exists(path)), None)
 
 
-def _run(args, timeout=240, cwd=None, stdin=None):
+def _run(args, timeout=240, cwd=None, stdin=None, env=None):
     return subprocess.run(
-        args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, stdin=stdin
+        args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, stdin=stdin, env=env
     )
 
 
@@ -164,6 +164,24 @@ class InstallerBuildTests(unittest.TestCase):
                 clean_silent_dry.returncode, 0,
                 clean_silent_dry.stdout + clean_silent_dry.stderr,
             )
+
+            # Silent install into a redirected LOCALAPPDATA (stage-swap path),
+            # then a second silent run over the existing dir (upgrade path).
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env = dict(os.environ)
+            env["LOCALAPPDATA"] = install_root
+            silent = _run([exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL)
+            self.assertEqual(silent.returncode, 0, silent.stdout + silent.stderr)
+            app_dir = os.path.join(install_root, "BlitzNoAds", "app")
+            self.assertTrue(os.path.isfile(os.path.join(app_dir, "scripts", "install.ps1")))
+            with open(os.path.join(app_dir, "version.txt"), encoding="utf-8-sig") as fh:
+                self.assertEqual(fh.read().strip(), _project_version())
+            parent = os.path.dirname(app_dir)
+            leftovers = [n for n in os.listdir(parent) if n.startswith(".blitznoads-")]
+            self.assertEqual(leftovers, [])
+            silent2 = _run([exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL)
+            self.assertEqual(silent2.returncode, 0, silent2.stdout + silent2.stderr)
 
 
 if __name__ == "__main__":

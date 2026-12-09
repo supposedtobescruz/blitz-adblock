@@ -56,6 +56,26 @@ if ([string]::IsNullOrWhiteSpace($StatePath)) {
     $StatePath = Join-Path $BuildDir 'wiring-state.json'
 }
 
+# --- installer preferences from a previous install ---------------------------
+# Silent updates honor choices made at GUI/console install time.
+try {
+    $prefsPath = Join-Path $appRoot '.installer-prefs.json'
+    if (Test-Path -LiteralPath $prefsPath) {
+        $prefs = Get-Content -LiteralPath $prefsPath -Raw | ConvertFrom-Json
+        if (-not $PSBoundParameters.ContainsKey('SkipDesktopShortcut') -and $prefs.desktopShortcut -eq $false) {
+            $SkipDesktopShortcut = $true
+            Write-InstallLog 'desktop shortcut skipped (saved preference)'
+        }
+        if (-not $PSBoundParameters.ContainsKey('SkipIfeo') -and $prefs.keepBlockingAfterUpdates -eq $false) {
+            $SkipIfeo = $true
+            Write-InstallLog 'IFEO update protection skipped (saved preference)'
+        }
+    }
+}
+catch {
+    Write-InstallLog "WARNING: could not read installer preferences: $($_.Exception.Message)"
+}
+
 # --- fatal payload check -----------------------------------------------------
 $launcher = Join-Path $Base 'launch_noads.ps1'
 $retarget = Join-Path $Base 'retarget_shortcuts.ps1'

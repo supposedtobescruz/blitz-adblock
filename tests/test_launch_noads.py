@@ -288,6 +288,14 @@ class LauncherParserTests(unittest.TestCase):
         self.assertIn("Move-Item -LiteralPath $proxyPortTmp -Destination $proxyPortFile", source)
         self.assertIn("Remove-Item -LiteralPath $proxyPortFile", source)
 
+    def test_update_download_validation_wiring(self):
+        source = _read_launcher()
+        self.assertIn("[System.IO.Path]::GetFileName([string]$parsed.asset_name)", source)
+        self.assertIn("refusing update download from untrusted URL", source)
+        self.assertIn("downloaded size mismatch", source)
+        self.assertIn("does not match update tag", source)
+        self.assertIn("[switch]$SkipUpdateCheck", source)
+
 
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")
 class ShowConfirmDialogTests(unittest.TestCase):

@@ -147,6 +147,11 @@ namespace BlitzNoAds
                     return 1;
                 }
 
+                if (!silent)
+                {
+                    WriteInstallerPrefs(installDir, createDesktopShortcut, true);
+                }
+
                 if (silent)
                 {
                     Console.WriteLine("[setup] installation complete (silent)");
@@ -355,45 +360,100 @@ namespace BlitzNoAds
         internal static void ExtractPayload(Stream payload, string installDir, Action<int> progress)
         {
             string root = Path.GetFullPath(installDir);
-            if (!root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+            string parentDir = Path.GetDirectoryName(root);
+            if (!string.IsNullOrEmpty(parentDir)) { Directory.CreateDirectory(parentDir); }
+            string staging = Path.Combine(parentDir, ".blitznoads-staging-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string backup = Path.Combine(parentDir, ".blitznoads-backup-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(staging);
+            string stagingRoot = Path.GetFullPath(staging);
+            if (!stagingRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
             {
-                root += Path.DirectorySeparatorChar;
+                stagingRoot += Path.DirectorySeparatorChar;
             }
-            Directory.CreateDirectory(installDir);
 
-            using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
+            bool swapped = false;
+            try
             {
-                VerifyPayloadHashes(archive);
-                int total = archive.Entries.Count;
-                int done = 0;
-                foreach (ZipArchiveEntry entry in archive.Entries)
+                using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
                 {
-                    if (entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
-                        entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+                    VerifyPayloadHashes(archive);
+                    int total = archive.Entries.Count;
+                    int done = 0;
+                    foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        continue;
-                    }
+                        if (entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
+                            entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
 
-                    if (string.Equals(NormalizeEntryPath(entry.FullName), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(NormalizeEntryPath(entry.FullName), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                        string fullPath = Path.GetFullPath(Path.Combine(staging, relative));
+                        if (!fullPath.StartsWith(stagingRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException("Unsafe zip entry escapes the install directory: " + entry.FullName);
+                        }
+
+                        string entryParent = Path.GetDirectoryName(fullPath);
+                        if (!string.IsNullOrEmpty(entryParent)) { Directory.CreateDirectory(entryParent); }
+                        entry.ExtractToFile(fullPath, true);
+                        done++;
+                        if (progress != null && total > 0) { progress(done * 100 / total); }
+                    }
+                }
+
+                bool hadExisting = Directory.Exists(installDir);
+                if (hadExisting)
+                {
+                    string oldPrefs = Path.Combine(installDir, ".installer-prefs.json");
+                    if (File.Exists(oldPrefs))
                     {
-                        continue;
+                        File.Copy(oldPrefs, Path.Combine(staging, ".installer-prefs.json"), true);
                     }
-
-                    string relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-                    string fullPath = Path.GetFullPath(Path.Combine(installDir, relative));
-                    if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                    Directory.Move(installDir, backup);
+                }
+                try
+                {
+                    Directory.Move(staging, installDir);
+                    swapped = true;
+                }
+                catch
+                {
+                    if (hadExisting && Directory.Exists(backup) && !Directory.Exists(installDir))
                     {
-                        throw new InvalidDataException("Unsafe zip entry escapes the install directory: " + entry.FullName);
+                        try { Directory.Move(backup, installDir); } catch { }
                     }
-
-                    string parent = Path.GetDirectoryName(fullPath);
-                    if (!string.IsNullOrEmpty(parent)) { Directory.CreateDirectory(parent); }
-                    if (File.Exists(fullPath)) { File.Delete(fullPath); }
-                    entry.ExtractToFile(fullPath, true);
-                    done++;
-                    if (progress != null && total > 0) { progress(done * 100 / total); }
+                    throw;
+                }
+                if (hadExisting && Directory.Exists(backup))
+                {
+                    try { Directory.Delete(backup, true); } catch { }
                 }
             }
+            finally
+            {
+                if (!swapped && Directory.Exists(staging))
+                {
+                    try { Directory.Delete(staging, true); } catch { }
+                }
+            }
+        }
+
+        internal static void WriteInstallerPrefs(string installDir, bool desktopShortcut, bool keepBlockingAfterUpdates)
+        {
+            try
+            {
+                string path = Path.Combine(installDir, ".installer-prefs.json");
+                string json = "{\"desktopShortcut\":" + (desktopShortcut ? "true" : "false") +
+                    ",\"keepBlockingAfterUpdates\":" + (keepBlockingAfterUpdates ? "true" : "false") + "}";
+                File.WriteAllText(path, json, new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine)
@@ -1234,6 +1294,7 @@ namespace BlitzNoAds
                 return;
             }
             _bar.Value = 100;
+            Setup.WriteInstallerPrefs(_installDir, _chkDesktop.Checked, !_skipIfeo);
             _completed = true;
             if (_doneBody != null)
             {

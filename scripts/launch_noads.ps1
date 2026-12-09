@@ -255,18 +255,46 @@ if ($pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled) {
                 Write-LauncherLog "WARNING: update check returned invalid JSON: $lastLine"
             }
             if ($parsed -and $parsed.asset_url -and $parsed.tag) {
-                $confirmMessage = "Blitz NoAds $($parsed.tag) is available (current $($parsed.current)). Download and install it now? Blitz will not be force-closed."
+                $assetName = [System.IO.Path]::GetFileName([string]$parsed.asset_name)
+                if (-not $assetName) { $assetName = 'BlitzNoAds-Setup.exe' }
+                $assetUri = $null
+                try { $assetUri = [System.Uri][string]$parsed.asset_url } catch { $assetUri = $null }
+                $assetHost = if ($assetUri) { $assetUri.Host } else { 'unknown host' }
+                $assetSizeText = ''
+                if ($parsed.asset_size) {
+                    $assetSizeText = ' (' + [math]::Round(([double]$parsed.asset_size) / 1MB, 1) + ' MB)'
+                }
+                $confirmMessage = "Blitz NoAds $($parsed.tag) is available (current $($parsed.current)). Download $assetName$assetSizeText from $assetHost and install it now? Blitz will not be force-closed."
                 $confirm = Show-ConfirmDialog $confirmMessage 'Blitz NoAds update'
                 if ($confirm) {
                     try {
+                        if (-not $assetUri -or $assetUri.Scheme -ne 'https' -or
+                            ($assetUri.Host -notlike '*github.com' -and $assetUri.Host -notlike '*githubusercontent.com')) {
+                            throw "refusing update download from untrusted URL: $($parsed.asset_url)"
+                        }
                         $updatesDir = Join-Path $buildDir 'updates'
                         New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
-                        $assetName = $parsed.asset_name
-                        if (-not $assetName) { $assetName = 'BlitzNoAds-Setup.exe' }
                         $dest = Join-Path $updatesDir $assetName
                         Invoke-WebRequest -Uri $parsed.asset_url -OutFile $dest -TimeoutSec 120 -UseBasicParsing
+                        if ($parsed.asset_size -and (Get-Item -LiteralPath $dest).Length -ne [long]$parsed.asset_size) {
+                            throw "downloaded size mismatch for $assetName"
+                        }
                         $proc = Start-Process $dest -Verb RunAs -ArgumentList '--silent' -Wait -PassThru
                         Write-LauncherLog "update installer exit code: $($proc.ExitCode)"
+                        if ($proc.ExitCode -eq 0) {
+                            $installedVersion = ''
+                            $versionFile = Join-Path $appRoot 'version.txt'
+                            if (Test-Path -LiteralPath $versionFile) {
+                                $installedVersion = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+                            }
+                            $expectedVersion = ([string]$parsed.tag).TrimStart('v')
+                            if ($installedVersion -and $installedVersion -ne $expectedVersion) {
+                                Write-LauncherLog "WARNING: installed version '$installedVersion' does not match update tag '$($parsed.tag)'"
+                            }
+                            elseif ($installedVersion) {
+                                Write-LauncherLog "update verified: version $installedVersion installed"
+                            }
+                        }
                     }
                     catch {
                         Write-LauncherLog "WARNING: update download/install failed: $($_.Exception.Message)"
