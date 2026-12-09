@@ -476,7 +476,8 @@ namespace BlitzNoAds
             Appearance = Appearance.Normal;
             FlatStyle = FlatStyle.Flat;
             FlatAppearance.BorderSize = 0;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
             Font = new Font("Segoe UI", 10.5f);
             Height = 28;
         }
@@ -490,6 +491,7 @@ namespace BlitzNoAds
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush bgBrush = new SolidBrush(Palette.Surface)) { g.FillRectangle(bgBrush, ClientRectangle); }
             if (Focused)
             {
                 using (GraphicsPath path = FluentGeometry.RoundedRect(new Rectangle(0, 1, Width - 1, Height - 3), 6))
@@ -606,7 +608,7 @@ namespace BlitzNoAds
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -714,7 +716,7 @@ namespace BlitzNoAds
             catch { }
 
             BuildBrandRail();
-            Panel rightHost = new Panel { Dock = DockStyle.Fill, BackColor = _pal.AppBg };
+            Panel rightHost = new Panel { Location = new Point(300, 0), Size = new Size(620, 600), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right, BackColor = _pal.AppBg };
             Controls.Add(rightHost);
             BuildOptionsPanel(rightHost);
             BuildProgressPanel(rightHost);
@@ -773,19 +775,19 @@ namespace BlitzNoAds
             brand.Location = new Point(20, 224);
             brand.Size = new Size(260, 34);
             brand.TextAlign = ContentAlignment.MiddleCenter;
-            rail.Controls.Add(brand);
+            brand.BackColor = Color.Transparent; rail.Controls.Add(brand);
 
             Label tagline = MakeLabel("Block Blitz.gg in-app ads.\r\nScoped to Blitz only.", 10.5f, false, Color.FromArgb(185, 192, 232));
             tagline.Location = new Point(20, 262);
             tagline.Size = new Size(260, 48);
             tagline.TextAlign = ContentAlignment.TopCenter;
-            rail.Controls.Add(tagline);
+            tagline.BackColor = Color.Transparent; rail.Controls.Add(tagline);
 
             Label version = MakeLabel("Version " + Setup.Version, 9f, false, Color.FromArgb(140, 150, 190));
             version.Location = new Point(20, 552);
             version.Size = new Size(260, 24);
             version.TextAlign = ContentAlignment.MiddleCenter;
-            rail.Controls.Add(version);
+            version.BackColor = Color.Transparent; rail.Controls.Add(version);
 
             Controls.Add(rail);
         }
@@ -794,6 +796,7 @@ namespace BlitzNoAds
         {
             return new Label
             {
+                BackColor = Color.Transparent,
                 Text = text,
                 Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
                 ForeColor = color,
@@ -803,16 +806,15 @@ namespace BlitzNoAds
 
         private CardPanel MakeOptionCard(Panel parent, int y, FluentCheckBox check, string description)
         {
-            CardPanel card = new CardPanel { Palette = _pal, Location = new Point(36, y), Size = new Size(parent.ClientSize.Width - 72, 68) };
+            CardPanel card = new CardPanel { Palette = _pal, Location = new Point(36, y), Size = new Size(548, 68) };
             card.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             check.Location = new Point(16, 10);
             check.Size = new Size(card.Width - 32, 28);
-            check.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             card.Controls.Add(check);
             Label desc = MakeLabel(description, 9.5f, false, _pal.TextSecondary);
+            desc.BackColor = _pal.Surface;
             desc.Location = new Point(48, 40);
             desc.Size = new Size(card.Width - 64, 20);
-            desc.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             card.Controls.Add(desc);
             parent.Controls.Add(card);
             return card;
@@ -832,8 +834,7 @@ namespace BlitzNoAds
                 "Admin rights are requested once by the installer itself; nothing else needs your attention.",
                 10.5f, false, _pal.TextSecondary);
             desc.Location = new Point(x, 70);
-            desc.Size = new Size(host.ClientSize.Width - 72, 44);
-            desc.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            desc.AutoSize = false; desc.Size = new Size(548, 44);
             _optionsPanel.Controls.Add(desc);
 
             Label optionsCaption = MakeLabel("Options", 11f, true, _pal.Text);
@@ -855,19 +856,16 @@ namespace BlitzNoAds
             locCaption.Location = new Point(x, 408);
             _optionsPanel.Controls.Add(locCaption);
 
-            CardPanel locCard = new CardPanel { Palette = _pal, Location = new Point(x, 434), Size = new Size(host.ClientSize.Width - 72, 44) };
-            locCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            CardPanel locCard = new CardPanel { Palette = _pal, Location = new Point(x, 434), Size = new Size(548, 44) };
             Label locText = MakeLabel(_installDir, 10f, false, _pal.Text);
             locText.Font = new Font("Consolas", 9.5f);
             locText.Location = new Point(16, 12);
             locCard.Controls.Add(locText);
             _optionsPanel.Controls.Add(locCard);
 
-            _btnInstall = new FluentButton { Palette = _pal, Primary = true, Text = "&Install", Location = new Point(host.ClientSize.Width - 36 - 132, 512) };
-            _btnInstall.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _btnInstall = new FluentButton { Palette = _pal, Primary = true, Text = "&Install", Location = new Point(452, 512) };
             _optionsPanel.Controls.Add(_btnInstall);
-            _btnCancel = new FluentButton { Palette = _pal, Primary = false, Text = "&Cancel", Location = new Point(host.ClientSize.Width - 36 - 132 - 140, 512) };
-            _btnCancel.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _btnCancel = new FluentButton { Palette = _pal, Primary = false, Text = "&Cancel", Location = new Point(312, 512) };
             _optionsPanel.Controls.Add(_btnCancel);
 
             host.Controls.Add(_optionsPanel);
@@ -883,16 +881,13 @@ namespace BlitzNoAds
 
             _statusLabel = MakeLabel("Preparing…", 10.5f, false, _pal.TextSecondary);
             _statusLabel.Location = new Point(x, 74);
-            _statusLabel.Size = new Size(host.ClientSize.Width - 72, 26);
-            _statusLabel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _statusLabel.AutoSize = false; _statusLabel.Size = new Size(548, 26);
             _progressPanel.Controls.Add(_statusLabel);
 
-            _bar = new FluentProgressBar { Palette = _pal, Location = new Point(x, 112), Width = host.ClientSize.Width - 72 };
-            _bar.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            _bar = new FluentProgressBar { Palette = _pal, Location = new Point(x, 112), Width = 548 };
             _progressPanel.Controls.Add(_bar);
 
-            CardPanel logCard = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(host.ClientSize.Width - 72, 330) };
-            logCard.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            CardPanel logCard = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(548, 330) };
             _logBox = new TextBox
             {
                 Multiline = true,
@@ -905,7 +900,6 @@ namespace BlitzNoAds
                 Location = new Point(12, 12),
                 Size = new Size(logCard.Width - 24, logCard.Height - 24)
             };
-            _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             logCard.Controls.Add(_logBox);
             _progressPanel.Controls.Add(logCard);
             host.Controls.Add(_progressPanel);
@@ -925,11 +919,10 @@ namespace BlitzNoAds
                 _installDir,
                 10.5f, false, _pal.TextSecondary);
             body.Location = new Point(x, 128);
-            body.Size = new Size(host.ClientSize.Width - 72, 120);
+            body.AutoSize = false; body.Size = new Size(548, 120);
             _donePanel.Controls.Add(body);
 
-            _btnDone = new FluentButton { Palette = _pal, Primary = true, Text = "&Finish", Location = new Point(host.ClientSize.Width - 36 - 132, 512) };
-            _btnDone.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _btnDone = new FluentButton { Palette = _pal, Primary = true, Text = "&Finish", Location = new Point(452, 512) };
             _btnDone.Click += PrimaryDoneClick;
             _donePanel.Controls.Add(_btnDone);
             host.Controls.Add(_donePanel);
@@ -946,11 +939,10 @@ namespace BlitzNoAds
             _errorPanel.Controls.Add(heading);
             _errorLabel = MakeLabel("", 10.5f, false, _pal.TextSecondary);
             _errorLabel.Location = new Point(x, 128);
-            _errorLabel.Size = new Size(host.ClientSize.Width - 72, 170);
+            _errorLabel.AutoSize = false; _errorLabel.Size = new Size(548, 170);
             _errorPanel.Controls.Add(_errorLabel);
 
-            _btnError = new FluentButton { Palette = _pal, Primary = true, Text = "&Close", Location = new Point(host.ClientSize.Width - 36 - 132, 512) };
-            _btnError.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            _btnError = new FluentButton { Palette = _pal, Primary = true, Text = "&Close", Location = new Point(452, 512) };
             _btnError.Click += delegate { Close(); };
             _errorPanel.Controls.Add(_btnError);
             host.Controls.Add(_errorPanel);
