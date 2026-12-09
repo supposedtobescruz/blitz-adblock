@@ -23,28 +23,44 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _run_powershell(script: str, timeout: int = 60) -> subprocess.CompletedProcess:
+def _run_powershell(
+    script: str, timeout: int = 60, env: dict | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
+        env=env,
     )
 
 
-def _resolve(cache_dir: str, timeout: int = 60) -> str | None:
+def _resolve(
+    cache_dir: str,
+    timeout: int = 60,
+    env: dict | None = None,
+    candidates: list[str] | None = None,
+) -> str | None:
     """Call Get-BlitzPython in a fresh powershell; None when it returns $null."""
     with tempfile.TemporaryDirectory() as tmp:
         script = os.path.join(tmp, "probe.ps1")
+        candidate_arg = ""
+        if candidates:
+            candidate_arg = " -Candidates @(" + ", ".join(
+                _ps_quote(candidate) for candidate in candidates
+            ) + ")"
         body = (
+            "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
             ". " + _ps_quote(RESOLVER) + "\n"
-            "$r = Get-BlitzPython -CacheDir " + _ps_quote(cache_dir) + "\n"
+            "$r = Get-BlitzPython -CacheDir " + _ps_quote(cache_dir) + candidate_arg + "\n"
             "if ($null -eq $r) { Write-Output 'RESULT:<NULL>' }\n"
             "else { Write-Output ('RESULT:' + $r) }\n"
         )
-        with open(script, "w", encoding="ascii") as fh:
+        with open(script, "w", encoding="utf-8-sig") as fh:
             fh.write(body)
-        proc = _run_powershell(script, timeout=timeout)
+        proc = _run_powershell(script, timeout=timeout, env=env)
         if proc.returncode != 0:
             raise AssertionError(
                 "powershell failed (%s): %s" % (proc.returncode, proc.stderr)
@@ -56,8 +72,83 @@ def _resolve(cache_dir: str, timeout: int = 60) -> str | None:
     raise AssertionError("resolver printed no RESULT line: %r" % proc.stdout)
 
 
+def _write_stub(directory: str, lines: list[str], name: str = "python.cmd") -> str:
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="ascii", newline="\r\n") as fh:
+        fh.write("\r\n".join(lines) + "\r\n")
+    return path
+
+
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")
 class ResolvePythonTests(unittest.TestCase):
+    def _real_python(self) -> str:
+        real = sys.executable
+        if not real or "WindowsApps" in real:
+            self.skipTest("test runner interpreter is not a real Python")
+        if os.path.basename(real).lower() not in ("python.exe", "python3.exe"):
+            self.skipTest("test runner interpreter is not python.exe")
+        return real
+
+    def test_broken_stub_is_skipped_and_real_python_found(self):
+        real = self._real_python()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            stub = _write_stub(
+                fake_bin,
+                [
+                    "@echo off",
+                    "chcp 65001 >nul",
+                    "echo GARBAGE_NOT_A_PYTHON",
+                    "exit /b 0",
+                ],
+            )
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(
+                [fake_bin, os.path.dirname(real), env.get("PATH", "")]
+            )
+            found = _resolve(
+                os.path.join(tmp, "cache"), env=env, candidates=["python"]
+            )
+        if found is None:
+            self.skipTest("no real Python 3 on PATH")
+        self.assertEqual(
+            os.path.normcase(os.path.abspath(found)),
+            os.path.normcase(os.path.abspath(real)),
+        )
+        self.assertNotEqual(
+            os.path.normcase(os.path.abspath(found)),
+            os.path.normcase(os.path.abspath(stub)),
+        )
+
+    def test_unicode_cache_is_utf8_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = os.path.join(tmp, "über")
+            stub = _write_stub(
+                stub_dir,
+                ["@echo off", "chcp 65001 >nul", "echo %~f0", "exit /b 0"],
+            )
+            cache = os.path.join(tmp, "cache-ñ")
+            env = dict(os.environ)
+            env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
+            found = _resolve(cache, env=env, candidates=["python"])
+            self.assertIsNotNone(found)
+            self.assertEqual(
+                os.path.normcase(os.path.abspath(found)),
+                os.path.normcase(os.path.abspath(stub)),
+            )
+            self.assertTrue(any(ord(ch) > 127 for ch in found), found)
+
+            cache_file = os.path.join(cache, "python-path.txt")
+            self.assertTrue(os.path.isfile(cache_file))
+            with open(cache_file, "rb") as fh:
+                raw = fh.read()
+            stored = raw.decode("utf-8-sig").strip()
+            self.assertEqual(stored, found)
+
+            again = _resolve(cache, env=env, candidates=["python"])
+            self.assertEqual(again, found)
+            self.assertTrue(os.path.isfile(cache_file))
     def test_poisoned_cache_falls_back_to_real_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "cache")

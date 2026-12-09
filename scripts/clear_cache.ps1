@@ -30,18 +30,28 @@ $backup = Join-Path $BackupDir ("cache-backup-" + $stamp)
 New-Item -ItemType Directory -Force -Path $backup | Out-Null
 
 $moved = 0
+$present = 0
+$failed = 0
 foreach ($name in @('Cache', 'Code Cache', 'Service Worker')) {
     $src = Join-Path $BlitzDir $name
     if (Test-Path $src) {
+        $present++
         try {
-            Move-Item $src (Join-Path $backup ($name -replace ' ', '_')) -Force
+            Move-Item $src (Join-Path $backup ($name -replace ' ', '_')) -Force -ErrorAction Stop
             $moved++
         }
         catch {
             Write-Host "could not move ${name}: $($_.Exception.Message)"
+            $failed++
         }
     }
 }
 
+if ($failed -gt 0) {
+    Write-Host "cache clear failed for $failed of $present folder(s); marker retained: $Marker"
+    exit 1
+}
+
 if (Test-Path $Marker) { Remove-Item $Marker -Force }
 Write-Host "cleared $moved folder(s), backup: $backup"
+exit 0

@@ -17,6 +17,37 @@ SCRIPT = os.path.join(ROOT, "scripts", "clear_cache.ps1")
 POWERSHELL = shutil.which("powershell")
 
 
+def _lock_directory(path: str):
+    """Open a directory handle without FILE_SHARE_DELETE so a rename fails.
+
+    Returns (kernel32, handle); the caller must call CloseHandle. Test-only:
+    this deterministically blocks Move-Item for one cache folder on Windows.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING,
+    # FILE_FLAG_BACKUP_SEMANTICS (required to open a directory).
+    handle = create(path, 0x80000000, 0x00000003, None, 3, 0x02000000, None)
+    if not handle:
+        raise OSError(ctypes.get_last_error(), "could not lock " + path)
+    return kernel32, handle
+
+
+
 @unittest.skipUnless(POWERSHELL, "powershell not found")
 class ClearCacheTests(unittest.TestCase):
     def setUp(self):
@@ -52,6 +83,8 @@ class ClearCacheTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
 
@@ -77,6 +110,22 @@ class ClearCacheTests(unittest.TestCase):
         for name in ("Cache", "Code_Cache", "Service_Worker"):
             self.assertTrue(os.path.isdir(os.path.join(moved, name)), name)
         self.assertFalse(os.path.exists(self.marker))
+
+    def test_blocked_backup_dest_retains_marker_and_exits_nonzero(self):
+        if os.name != "nt":
+            self.skipTest("directory handles are Windows-specific")
+        os.makedirs(os.path.dirname(self.marker))
+        with open(self.marker, "w", encoding="utf-8") as fh:
+            fh.write("version 1.2.3 -> 1.2.4")
+        kernel32, handle = _lock_directory(os.path.join(self.blitz, "Cache"))
+        try:
+            result = self._run()
+        finally:
+            kernel32.CloseHandle(handle)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertTrue(os.path.isdir(os.path.join(self.blitz, "Cache")))
+        self.assertIn("marker retained", result.stdout)
 
 
 if __name__ == "__main__":

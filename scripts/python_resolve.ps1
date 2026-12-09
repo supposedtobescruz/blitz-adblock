@@ -8,8 +8,10 @@
 # Resolution order:
 #   1. build\python-path.txt, but only when the file exists and the
 #      interpreter still answers ``-c "import sys; print(sys.executable)"``.
-#   2. each candidate in order: ``py -3`` first, then ``python``.
-# The first working interpreter is cached as ASCII in python-path.txt.
+#   2. each candidate in order: ``py -3`` first, then ``python``. Every PATH
+#      match for a candidate is probed (at most 10 per candidate) because the
+#      first match can be a broken wrapper while a real interpreter follows.
+# The first working interpreter is cached as UTF-8 in python-path.txt.
 
 $script:BlitzPythonProbe = 'import sys; print(sys.executable)'
 $script:BlitzPythonDefaultCache = Join-Path $PSScriptRoot '..\build'
@@ -41,7 +43,7 @@ function Save-BlitzPythonPath([string]$Exe, [string]$CacheDir) {
     if (-not $CacheDir) { return }
     try {
         New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-        Set-Content -Path (Join-Path $CacheDir 'python-path.txt') -Value $Exe -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $CacheDir 'python-path.txt') -Value $Exe -Encoding UTF8
     }
     catch {
         # An unwritable cache only costs a re-probe on the next launch.
@@ -58,7 +60,7 @@ function Get-BlitzPython {
     if ($CacheDir) {
         $cacheFile = Join-Path $CacheDir 'python-path.txt'
         if (Test-Path -LiteralPath $cacheFile) {
-            $cached = ((Get-Content -LiteralPath $cacheFile -Raw) -as [string])
+            $cached = ((Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8) -as [string])
             if ($cached) { $cached = $cached.Trim() }
             if (Test-BlitzPythonPath $cached) {
                 try {
@@ -74,20 +76,31 @@ function Get-BlitzPython {
 
     foreach ($candidate in $Candidates) {
         if (-not $candidate) { continue }
-        $command = Get-Command $candidate -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if (-not $command) { continue }
-
         $launcher = ($candidate -eq 'py' -or [IO.Path]::GetFileNameWithoutExtension($candidate) -eq 'py')
-        try {
-            $exe = Get-BlitzPythonProbe $command.Source -UsePyLauncher:$launcher
+        $commands = @(Get-Command $candidate -All -ErrorAction SilentlyContinue)
+        $probes = 0
+        $seen = @{}
+        foreach ($command in $commands) {
+            if ($null -eq $command) { continue }
+            $source = [string]$command.Source
+            if (-not $source) { continue }
+            if ($source -match 'WindowsApps') { continue }
+            $key = $source.ToLower()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            if ($probes -ge 10) { break }
+            $probes++
+
+            try {
+                $exe = Get-BlitzPythonProbe $source -UsePyLauncher:$launcher
+            }
+            catch {
+                continue
+            }
+            if (-not $exe -or -not (Test-BlitzPythonPath $exe)) { continue }
+            Save-BlitzPythonPath $exe $CacheDir
+            return $exe
         }
-        catch {
-            continue
-        }
-        if (-not $exe -or -not (Test-BlitzPythonPath $exe)) { continue }
-        Save-BlitzPythonPath $exe $CacheDir
-        return $exe
     }
 
     return $null

@@ -71,6 +71,7 @@ if ($RevertHosts) {
         }
         catch {
             Write-Warning "hosts revert failed (an elevated shell may be required): $($_.Exception.Message)"
+            $failures++
         }
     }
 }

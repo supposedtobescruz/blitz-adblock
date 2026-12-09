@@ -309,5 +309,48 @@ class WiringUninstallTests(unittest.TestCase):
                 _ps(cleanup)
 
 
+    def test_hosts_revert_failure_blocks_state_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = os.path.join(tmp, "sandbox")
+            sandbox_scripts = os.path.join(sandbox, "scripts")
+            os.makedirs(sandbox_scripts)
+            shutil.copy2(UNINSTALL, os.path.join(sandbox_scripts, "uninstall.ps1"))
+            shutil.copy2(
+                os.path.join(SCRIPTS, "wiring_state.ps1"),
+                os.path.join(sandbox_scripts, "wiring_state.ps1"),
+            )
+            with open(
+                os.path.join(sandbox_scripts, "hosts_revert.ps1"),
+                "w",
+                encoding="ascii",
+            ) as fh:
+                fh.write("Write-Output 'stub hosts revert'\nexit 9\n")
+
+            state_path = os.path.join(sandbox, "wiring-state.json")
+            _write_state(state_path, [], [])
+
+            result = _ps_script(
+                os.path.join(sandbox_scripts, "uninstall.ps1"),
+                [
+                    "-Base",
+                    sandbox_scripts,
+                    "-StatePath",
+                    state_path,
+                    "-RevertHosts",
+                    "-LauncherShortcutName",
+                    self._unique_launcher_name(),
+                ],
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertTrue(os.path.exists(state_path))
+            self.assertEqual(
+                glob.glob(os.path.join(sandbox, "wiring-state.restored-*.json")), []
+            )
+            self.assertIn(
+                "failure",
+                (result.stdout + result.stderr).lower(),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
