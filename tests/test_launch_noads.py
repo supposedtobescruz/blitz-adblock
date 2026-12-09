@@ -284,7 +284,8 @@ class LauncherParserTests(unittest.TestCase):
     def test_proxy_port_file_wiring(self):
         source = _read_launcher()
         self.assertIn("proxy-port.txt", source)
-        self.assertIn("Set-Content -LiteralPath $proxyPortFile", source)
+        self.assertIn("Set-Content -LiteralPath $proxyPortTmp", source)
+        self.assertIn("Move-Item -LiteralPath $proxyPortTmp -Destination $proxyPortFile", source)
         self.assertIn("Remove-Item -LiteralPath $proxyPortFile", source)
 
 

@@ -130,8 +130,9 @@ namespace BlitzNoAds
                 }
             }
 
-            bool wipeCache = false;
-            if (!silent)
+            bool wipeCache = string.Equals(
+                (Environment.GetEnvironmentVariable("BLITZ_NOADS_CACHE_WIPE") ?? "").Trim(), "1");
+            if (!silent && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("BLITZ_NOADS_CACHE_WIPE")))
             {
                 Console.Write("Wipe Blitz cache (Cache, Code Cache, Service Worker)? [y/N]: ");
                 string answer = Console.ReadLine();
@@ -204,8 +205,8 @@ namespace BlitzNoAds
             }
 
             // (2) Remove only IFEO Debugger values that point at BlitzNoAds.
-            CleanIfeo(IfeoParent, failures);
-            CleanIfeo(IfeoWowParent, failures);
+            CleanIfeo(IfeoParent + "\\Blitz.exe", failures);
+            CleanIfeo(IfeoWowParent + "\\Blitz.exe", failures);
 
             // (3) Remove the extra hardlinks; the real Blitz.exe is untouched.
             DeleteHardlinks(hardlinkReal, hardlinkWer, failures);

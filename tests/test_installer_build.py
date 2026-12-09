@@ -29,7 +29,7 @@ CSC = next((path for path in CSC_CANDIDATES if os.path.exists(path)), None)
 
 def _run(args, timeout=240, cwd=None, stdin=None):
     return subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, cwd=cwd, stdin=stdin
+        args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, stdin=stdin
     )
 
 

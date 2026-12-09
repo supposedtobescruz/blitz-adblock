@@ -493,7 +493,9 @@ if ($UseLocalProxy) {
     # proxy switch directly here for launches that do not go through the wrapper.
     $proxyPortFile = Join-Path $buildDir 'proxy-port.txt'
     try {
-        Set-Content -LiteralPath $proxyPortFile -Value ([string]$listenPort) -Encoding ASCII
+        $proxyPortTmp = $proxyPortFile + '.tmp-' + $PID
+        Set-Content -LiteralPath $proxyPortTmp -Value ([string]$listenPort) -Encoding ASCII
+        Move-Item -LiteralPath $proxyPortTmp -Destination $proxyPortFile -Force
     }
     catch {
         Write-LauncherLog "WARNING: could not write proxy port file: $($_.Exception.Message)"

@@ -65,7 +65,7 @@ namespace BlitzNoAds
                         return form.ExitCode;
                     }
                 }
-                return Run(dryRun, silent);
+                return Run(dryRun, silent, noGui);
             }
             catch (Exception ex)
             {
@@ -92,7 +92,7 @@ namespace BlitzNoAds
                 "app");
         }
 
-        private static int Run(bool dryRun, bool silent)
+        private static int Run(bool dryRun, bool silent, bool noGui)
         {
             string installDir = GetInstallDir();
 
@@ -136,7 +136,7 @@ namespace BlitzNoAds
                 int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null);
                 if (exitCode != 0)
                 {
-                    if (!silent)
+                    if (!silent && !noGui)
                     {
                         MessageBox.Show(
                             "Installation failed (install.ps1 exit code " + exitCode + ").\n\nSee log:\n" + logPath,
@@ -153,11 +153,15 @@ namespace BlitzNoAds
                     return 0;
                 }
 
-                DialogResult answer = MessageBox.Show(
+                DialogResult answer = DialogResult.No;
+                if (!noGui)
+                {
+                answer = MessageBox.Show(
                     "Blitz NoAds installed to:\n" + installDir + "\n\nLaunch Blitz now?",
                     "Blitz NoAds Setup",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information);
+                }
                 if (answer == DialogResult.Yes)
                 {
                     try { LaunchBlitz(installScript); }
@@ -198,20 +202,8 @@ namespace BlitzNoAds
                     shown++;
                     if (shown >= 5) { break; }
                 }
-                bool hasManifest = false;
-                foreach (ZipArchiveEntry entry in archive.Entries)
-                {
-                    if (string.Equals(NormalizeEntryPath(entry.FullName), "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
-                    {
-                        hasManifest = true;
-                        break;
-                    }
-                }
                 int verified = VerifyPayloadHashes(archive);
-                if (hasManifest)
-                {
-                    Console.WriteLine("payload integrity: OK (" + verified + " files)");
-                }
+                Console.WriteLine("payload integrity: OK (" + verified + " files)");
             }
             return true;
         }
@@ -219,7 +211,26 @@ namespace BlitzNoAds
         private static string NormalizeEntryPath(string path)
         {
             if (path == null) { return string.Empty; }
-            return path.Replace('/', '\\').TrimStart('\\');
+            string unified = path.Replace('/', '\\').TrimStart('\\');
+            List<string> parts = new List<string>();
+            foreach (string part in unified.Split('\\'))
+            {
+                if (part.Length == 0 || part == ".") { continue; }
+                if (part == "..")
+                {
+                    if (parts.Count > 0 && parts[parts.Count - 1] != "..")
+                    {
+                        parts.RemoveAt(parts.Count - 1);
+                    }
+                    else
+                    {
+                        parts.Add(part);
+                    }
+                    continue;
+                }
+                parts.Add(part);
+            }
+            return string.Join("\\", parts.ToArray());
         }
 
         private static string ComputeStreamSha256Hex(Stream stream)
@@ -250,7 +261,10 @@ namespace BlitzNoAds
                     manifestEntry = entry;
                 }
             }
-            if (manifestEntry == null) { return 0; }
+            if (manifestEntry == null)
+            {
+                throw new InvalidDataException("payload integrity manifest missing (SHA256SUMS.txt); refusing unverified payload");
+            }
 
             Dictionary<string, string> expectedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             using (Stream manifestStream = manifestEntry.Open())
@@ -265,6 +279,15 @@ namespace BlitzNoAds
                     string listedPath = NormalizeEntryPath(line.Substring(66).Trim());
                     if (listedPath.Length == 0) { continue; }
                     expectedByPath[listedPath] = expectedHash;
+                }
+            }
+
+            foreach (string present in entriesByPath.Keys)
+            {
+                if (!string.Equals(present, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) &&
+                    !expectedByPath.ContainsKey(present))
+                {
+                    throw new InvalidDataException("payload integrity check failed (unlisted entry): " + present);
                 }
             }
 
@@ -838,6 +861,18 @@ namespace BlitzNoAds
         private Timer _fadeTimer;
         private string _installScript;
         private bool _skipIfeo;
+        private bool _completed;
+        private Label _doneBody;
+        private string _doneBaseText;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_completed && ExitCode == 0 && _optionsPanel != null && _optionsPanel.Visible)
+            {
+                ExitCode = 1;
+            }
+            base.OnFormClosing(e);
+        }
 
         public int ExitCode { get; private set; }
 
@@ -892,13 +927,14 @@ namespace BlitzNoAds
             };
 
             _btnInstall.Click += PrimaryOptionsClick;
-            _btnCancel.Click += delegate { Close(); };
+            _btnCancel.Click += delegate { ExitCode = 1; Close(); };
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Escape && _optionsPanel.Visible)
             {
+                ExitCode = 1;
                 Close();
             }
             base.OnKeyDown(e);
@@ -1064,6 +1100,8 @@ namespace BlitzNoAds
                 10.5f, false, _pal.TextSecondary);
             body.Location = new Point(x, 128);
             body.AutoSize = false; body.Size = new Size(548, 120);
+            _doneBody = body;
+            _doneBaseText = body.Text;
             _donePanel.Controls.Add(body);
 
             _btnDone = new FluentButton { Palette = _pal, Primary = true, Text = "&Finish", Location = new Point(452, 512) };
@@ -1196,6 +1234,13 @@ namespace BlitzNoAds
                 return;
             }
             _bar.Value = 100;
+            _completed = true;
+            if (_doneBody != null)
+            {
+                _doneBody.Text = _doneBaseText + (_skipIfeo
+                    ? "\r\n\r\nNote: update protection (IFEO) was not enabled, so after a Blitz update ads may appear until you relaunch Blitz through the shortcut."
+                    : "");
+            }
             _btnDone.Text = _chkLaunch.Checked ? "&Launch Blitz" : "&Finish";
             ExitCode = 0;
             ShowPage(_donePanel, true);

@@ -252,14 +252,22 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("PAC URL invalid", self._log_text())
 
     def test_proxy_mode_injects_recorded_loopback_port(self):
-        port_file = os.path.join(self.install_dir, "proxy-port.txt")
-        with open(port_file, "w", encoding="ascii") as fh:
-            fh.write("14000\n")
-        self._write_config(proxy_port_file=port_file)
-        _, argv = self._run(["--updated"])
+        import socket
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        try:
+            port_file = os.path.join(self.install_dir, "proxy-port.txt")
+            with open(port_file, "w", encoding="ascii") as fh:
+                fh.write("%d\n" % port)
+            self._write_config(proxy_port_file=port_file)
+            _, argv = self._run(["--updated"])
+        finally:
+            listener.close()
         self.assertEqual(
             argv,
-            ["--updated", "--proxy-server=127.0.0.1:14000", "--disable-quic"],
+            ["--updated", "--proxy-server=127.0.0.1:%d" % port, "--disable-quic"],
         )
 
     def test_missing_proxy_port_file_falls_back_to_pac(self):

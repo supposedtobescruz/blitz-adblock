@@ -32,6 +32,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -242,8 +243,13 @@ namespace BlitzNoAds
                     port > 0 &&
                     port <= 65535)
                 {
-                    return "--proxy-server=127.0.0.1:" +
-                        port.ToString(CultureInfo.InvariantCulture);
+                    if (IsLoopbackPortAlive(port))
+                    {
+                        return "--proxy-server=127.0.0.1:" +
+                            port.ToString(CultureInfo.InvariantCulture);
+                    }
+                    Log("proxy port file names dead port " + port + "; using the PAC: " +
+                        config.ProxyPortFile);
                 }
 
                 Log("proxy port file missing or invalid; using the PAC: " +
@@ -265,6 +271,26 @@ namespace BlitzNoAds
             }
 
             return "--proxy-pac-url=" + pac;
+        }
+
+        private static bool IsLoopbackPortAlive(int port)
+        {
+            TcpClient client = new TcpClient();
+            try
+            {
+                IAsyncResult result = client.BeginConnect("127.0.0.1", port, null, null);
+                if (!result.AsyncWaitHandle.WaitOne(300)) { return false; }
+                client.EndConnect(result);
+                return client.Connected;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                try { client.Close(); } catch { }
+            }
         }
 
         private static string ReadFirstLine(string path)
@@ -292,17 +318,18 @@ namespace BlitzNoAds
             }
             catch (Exception ex)
             {
-                Log("spawn failed (" + ex.Message + "); failing open to " + sourcePath);
+                Log("spawn failed (" + ex.Message + "); retrying real exe once");
             }
 
             try
             {
-                Spawn(sourcePath, fallbackArgs);
+                System.Threading.Thread.Sleep(200);
+                Spawn(realPath, launchArgs);
                 return 0;
             }
             catch (Exception ex)
             {
-                Log("fail-open spawn failed: " + Describe(ex));
+                Log("spawn failed after retry (falling back to the intercepted exe would re-enter this wrapper via IFEO): " + Describe(ex));
                 try
                 {
                     MessageBox.Show(
@@ -337,10 +364,32 @@ namespace BlitzNoAds
                 passThrough.Add(args[i]);
             }
 
+            // Never respawn args[0]: it is the IFEO-intercepted Blitz.exe and
+            // would re-enter this wrapper forever. Use the BlitzReal sibling.
+            string dir = Path.GetDirectoryName(args[0]);
+            string realSibling = string.IsNullOrEmpty(dir) ? null : Path.Combine(dir, "BlitzReal.exe");
+            if (realSibling == null || !File.Exists(realSibling))
+            {
+                Log("no config and no BlitzReal.exe sibling; refusing to respawn intercepted exe: " + args[0]);
+                try
+                {
+                    MessageBox.Show(
+                        "BlitzNoAds could not start Blitz." + Environment.NewLine +
+                        "Wrapper configuration is missing and no BlitzReal.exe was found next to Blitz.exe.",
+                        "BlitzNoAds",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+                catch (Exception)
+                {
+                }
+                return 1;
+            }
+
             try
             {
-                Spawn(args[0], passThrough);
-                Log("fail-open launch: " + args[0]);
+                Spawn(realSibling, passThrough);
+                Log("fail-open launch: " + realSibling);
                 return 0;
             }
             catch (Exception ex)
@@ -474,14 +523,28 @@ namespace BlitzNoAds
                     return;
                 }
 
-                if (File.Exists(realPath))
+                string tmpLink = realPath + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
                 {
-                    File.Delete(realPath);
+                    if (!CreateHardLinkW(tmpLink, sourcePath, IntPtr.Zero))
+                    {
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                    if (File.Exists(realPath))
+                    {
+                        File.Replace(tmpLink, realPath, null);
+                    }
+                    else
+                    {
+                        File.Move(tmpLink, realPath);
+                    }
                 }
-
-                if (!CreateHardLinkW(realPath, sourcePath, IntPtr.Zero))
+                finally
                 {
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if (File.Exists(tmpLink))
+                    {
+                        try { File.Delete(tmpLink); } catch { }
+                    }
                 }
 
                 Log("refreshed hardlink: " + realPath + " -> " + sourcePath);
