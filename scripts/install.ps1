@@ -31,7 +31,8 @@ param(
     [switch]$SkipAutostart,
     [switch]$SkipIfeo,
     [string]$IfeoRootPath = '',
-    [string]$BlitzInstallDir = ''
+    [string]$BlitzInstallDir = '',
+    [string]$VersionFilePath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -263,6 +264,31 @@ if (-not $SkipUninstallRegister) {
 }
 else {
     Write-InstallLog 'uninstall registration skipped (-SkipUninstallRegister)'
+}
+
+# --- version file (auto-update reads this first) ------------------------------
+try {
+    $versionForFile = '0.1.0'
+    $pyprojectPathV = Join-Path $appRoot 'pyproject.toml'
+    if (Test-Path -LiteralPath $pyprojectPathV) {
+        $versionMatchV = [regex]::Match(
+            (Get-Content -LiteralPath $pyprojectPathV -Raw),
+            '(?m)^\s*version\s*=\s*"([^"]+)"')
+        if ($versionMatchV.Success) {
+            $versionForFile = $versionMatchV.Groups[1].Value
+        }
+    }
+    $versionFile = if ([string]::IsNullOrWhiteSpace($VersionFilePath)) {
+        Join-Path $appRoot 'version.txt'
+    }
+    else {
+        $VersionFilePath
+    }
+    [System.IO.File]::WriteAllText($versionFile, $versionForFile + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+    Write-InstallLog "version file written: $versionFile ($versionForFile)"
+}
+catch {
+    Write-InstallLog "WARNING: version file write failed: $($_.Exception.Message)"
 }
 
 # --- IFEO debugger registration ---------------------------------------------

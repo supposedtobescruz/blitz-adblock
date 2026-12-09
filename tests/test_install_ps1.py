@@ -36,7 +36,7 @@ START_MENU_NAMES = (
 
 
 def _run(args, timeout=180):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def _ps(command, timeout=180):
@@ -155,6 +155,7 @@ class InstallScriptTests(unittest.TestCase):
             os.makedirs(desktop_dir)
             start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
             state_path = os.path.join(tmp, "wiring-state.json")
+            version_file = os.path.join(tmp, "version.txt")
             key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
 
             try:
@@ -176,6 +177,8 @@ class InstallScriptTests(unittest.TestCase):
                         "-UninstallKeyPath",
                         key,
                         "-SkipAutostart",
+                        "-VersionFilePath",
+                        version_file,
                     ],
                     timeout=180,
                 )
@@ -230,6 +233,9 @@ class InstallScriptTests(unittest.TestCase):
                 values = json.loads(read.stdout)
                 self.assertEqual(values["DisplayName"], "Blitz NoAds")
                 self.assertEqual(values["DisplayVersion"], _project_version())
+                self.assertTrue(os.path.isfile(version_file), "version file missing")
+                with open(version_file, encoding="utf-8-sig") as fh:
+                    self.assertEqual(fh.read().strip(), _project_version())
                 self.assertIn("uninstall.ps1", values["UninstallString"])
             finally:
                 _remove_key(key)
@@ -243,6 +249,7 @@ class InstallScriptTests(unittest.TestCase):
             shortcut_dir = os.path.join(tmp, "shortcuts")
             os.makedirs(shortcut_dir)
             state_path = os.path.join(tmp, "wiring-state.json")
+            version_file = os.path.join(tmp, "version.txt")
             key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
 
             try:
@@ -264,6 +271,8 @@ class InstallScriptTests(unittest.TestCase):
                         "-UninstallKeyPath",
                         key,
                         "-SkipAutostart",
+                        "-VersionFilePath",
+                        version_file,
                         "-SkipDesktopShortcut",
                         "-SkipStartMenuShortcuts",
                     ],
@@ -291,6 +300,7 @@ class InstallScriptTests(unittest.TestCase):
             blitz_dir = os.path.join(tmp, "Blitz")
             os.makedirs(blitz_dir)
             start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
+            version_file = os.path.join(tmp, "version.txt")
             base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
             parent = base_key + "\\IFEO"
             key_path = parent + "\\Blitz.exe"
@@ -303,6 +313,8 @@ class InstallScriptTests(unittest.TestCase):
                 build_dir,
                 "-SkipShortcuts",
                 "-SkipAutostart",
+                        "-VersionFilePath",
+                        version_file,
                 "-SkipUninstallRegister",
                 "-IfeoRootPath",
                 parent,
@@ -388,6 +400,8 @@ class InstallScriptTests(unittest.TestCase):
                     start_menu_dir,
                     "-LauncherShortcutName",
                     "BlitzNoAdsTest-" + uuid.uuid4().hex,
+                    "-IfeoRootPath",
+                    os.path.join(tmp, "ifeo-sim"),
                 ],
                 timeout=120,
             )

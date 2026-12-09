@@ -124,6 +124,11 @@ foreach ($file in @(
     Copy-Item -Path (Join-Path $repo $file) -Destination $stage -Force
 }
 
+# Version stamp shipped in the payload; installer and bootstrapper read it.
+[System.IO.File]::WriteAllText(
+    (Join-Path $stage 'version.txt'), $Version + "`r`n",
+    (New-Object System.Text.UTF8Encoding $false))
+
 # Bytecode caches are machine-specific noise; never ship them.
 Get-ChildItem -Path (Join-Path $stage 'scripts') -Directory -Filter '__pycache__' -Recurse |
     Remove-Item -Recurse -Force

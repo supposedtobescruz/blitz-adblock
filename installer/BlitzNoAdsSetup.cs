@@ -51,7 +51,13 @@ namespace BlitzNoAds
                 {
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
-                    using (SetupForm form = new SetupForm())
+                    string guiVersion = Version;
+                    Stream vp = Assembly.GetExecutingAssembly().GetManifestResourceStream("PayloadZip");
+                    if (vp != null)
+                    {
+                        using (vp) { guiVersion = ReadPayloadVersion(vp); }
+                    }
+                    using (SetupForm form = new SetupForm(guiVersion))
                     {
                         Application.Run(form);
                         return form.ExitCode;
@@ -96,10 +102,12 @@ namespace BlitzNoAds
 
             using (payload)
             {
+                string payloadVersion = ReadPayloadVersion(payload);
                 if (dryRun)
                 {
                     Console.WriteLine("Blitz NoAds setup (dry run)");
                     Console.WriteLine("installDir: " + installDir);
+                    Console.WriteLine("payload version: " + payloadVersion);
                     if (!dryRunReport(payload)) { return 1; }
                     return 0;
                 }
@@ -190,6 +198,45 @@ namespace BlitzNoAds
                 }
             }
             return true;
+        }
+
+        internal static string ReadPayloadVersion(Stream payload)
+        {
+            try
+            {
+                payload.Seek(0, SeekOrigin.Begin);
+                using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read, true))
+                {
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        string name = entry.FullName.Replace('/', '\\');
+                        if (string.Equals(name, "version.txt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            using (StreamReader reader = new StreamReader(entry.Open()))
+                            {
+                                string line = reader.ReadLine();
+                                if (!string.IsNullOrWhiteSpace(line))
+                                {
+                                    string v = line.Trim();
+                                    bool ok = v.Length > 0;
+                                    foreach (char c in v)
+                                    {
+                                        if (!(char.IsDigit(c) || c == '.' || c == '-' || char.IsLetter(c))) { ok = false; break; }
+                                    }
+                                    if (ok)
+                                    {
+                                        payload.Seek(0, SeekOrigin.Begin);
+                                        return v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            try { payload.Seek(0, SeekOrigin.Begin); } catch { }
+            return Version;
         }
 
         internal static void ExtractPayload(Stream payload, string installDir, Action<int> progress)
@@ -674,6 +721,7 @@ namespace BlitzNoAds
         private readonly FluentPalette _pal;
         private readonly string _installDir;
         private readonly string _logPath;
+        private readonly string _displayVersion;
         private readonly BackgroundWorker _worker;
         private Panel _optionsPanel;
         private Panel _progressPanel;
@@ -697,8 +745,9 @@ namespace BlitzNoAds
 
         public int ExitCode { get; private set; }
 
-        public SetupForm()
+        public SetupForm(string displayVersion = null)
         {
+            _displayVersion = string.IsNullOrWhiteSpace(displayVersion) ? Setup.Version : displayVersion.Trim();
             _pal = FluentPalette.SystemPrefersDark() ? FluentPalette.Dark() : FluentPalette.Light();
             _installDir = Setup.GetInstallDir();
             _logPath = Path.Combine(Path.Combine(_installDir, "build"), "install.log");
@@ -783,7 +832,7 @@ namespace BlitzNoAds
             tagline.TextAlign = ContentAlignment.TopCenter;
             tagline.BackColor = Color.Transparent; rail.Controls.Add(tagline);
 
-            Label version = MakeLabel("Version " + Setup.Version, 9f, false, Color.FromArgb(140, 150, 190));
+            Label version = MakeLabel("Version " + _displayVersion, 9f, false, Color.FromArgb(140, 150, 190));
             version.Location = new Point(20, 552);
             version.Size = new Size(260, 24);
             version.TextAlign = ContentAlignment.MiddleCenter;

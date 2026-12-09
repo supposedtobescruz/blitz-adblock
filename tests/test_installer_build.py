@@ -89,6 +89,12 @@ class InstallerBuildTests(unittest.TestCase):
                 "domains.txt",
             ):
                 self.assertIn(expected, names)
+            self.assertIn("version.txt", names)
+            with zipfile.ZipFile(payload) as archive:
+                self.assertEqual(
+                    archive.read("version.txt").decode("utf-8").strip(),
+                    _project_version(),
+                )
 
             dry = _run([exe, "--dry-run"], timeout=60)
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
@@ -96,6 +102,7 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertIn("BlitzNoAds", dry.stdout)
             self.assertIn("app", dry.stdout)
             self.assertIn("payload entries", dry.stdout)
+            self.assertIn("payload version: " + _project_version(), dry.stdout)
 
             # --silent must skip every prompt; with --dry-run it returns at once.
             silent_dry = _run(
