@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -17,6 +18,12 @@ LAUNCHER = os.path.join(SCRIPTS, "launch_noads.ps1")
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 STORE_STUB = r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
+
+
+def _canonical(path: str) -> str:
+    # GitHub's Windows runners hand out 8.3 paths (RUNNER~1) while COM and
+    # PowerShell report the long form, so compare resolved, case-folded paths.
+    return os.path.normcase(str(Path(path).resolve()))
 
 
 def _ps_quote(value: str) -> str:
@@ -112,31 +119,35 @@ class ResolvePythonTests(unittest.TestCase):
             )
         if found is None:
             self.skipTest("no real Python 3 on PATH")
-        self.assertEqual(
-            os.path.normcase(os.path.abspath(found)),
-            os.path.normcase(os.path.abspath(real)),
-        )
-        self.assertNotEqual(
-            os.path.normcase(os.path.abspath(found)),
-            os.path.normcase(os.path.abspath(stub)),
-        )
+        self.assertEqual(_canonical(found), _canonical(real))
+        self.assertNotEqual(_canonical(found), _canonical(stub))
 
     def test_unicode_cache_is_utf8_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub_dir = os.path.join(tmp, "über")
             stub = _write_stub(
                 stub_dir,
-                ["@echo off", "chcp 65001 >nul", "echo %~f0", "exit /b 0"],
+                [
+                    "@echo off",
+                    "chcp 65001 >nul",
+                    "echo %~dp0python.exe",
+                    "exit /b 0",
+                ],
             )
+            # The resolver only accepts real interpreter names, so the wrapper
+            # reports a python.exe sibling. The placeholder exists but is not
+            # a working interpreter: the cached-path probe fails and resolution
+            # falls back to the PATH wrapper, which reports the same path.
+            exe = os.path.join(stub_dir, "python.exe")
+            with open(exe, "wb"):
+                pass
             cache = os.path.join(tmp, "cache-ñ")
             env = dict(os.environ)
             env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
+            env["PYTHONUTF8"] = "1"
             found = _resolve(cache, env=env, candidates=["python"])
             self.assertIsNotNone(found)
-            self.assertEqual(
-                os.path.normcase(os.path.abspath(found)),
-                os.path.normcase(os.path.abspath(stub)),
-            )
+            self.assertEqual(_canonical(found), _canonical(exe))
             self.assertTrue(any(ord(ch) > 127 for ch in found), found)
 
             cache_file = os.path.join(cache, "python-path.txt")
@@ -176,10 +187,7 @@ class ResolvePythonTests(unittest.TestCase):
                 fh.write(real + "\n")
             found = _resolve(cache)
         self.assertIsNotNone(found)
-        self.assertEqual(
-            os.path.normcase(os.path.abspath(found)),
-            os.path.normcase(os.path.abspath(real)),
-        )
+        self.assertEqual(_canonical(found), _canonical(real))
 
     def test_scripts_parse(self):
         paths = [p for p in (RESOLVER, LAUNCHER) if os.path.isfile(p)]

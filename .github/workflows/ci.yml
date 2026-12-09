@@ -8,14 +8,15 @@ jobs:
   python-tests:
     name: Python ${{ matrix.python }} tests
     runs-on: windows-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python: ["3.9", "3.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
@@ -38,13 +39,14 @@ jobs:
             Write-Host "Skipping tomllib check on Python $version (needs 3.11+; the Python 3.12 leg covers it)"
             exit 0
           }
-          python -c "import tomllib; tomllib.load(open('pyproject.toml','rb')); print('pyproject ok')"
+          python -c "import pathlib, tomllib; tomllib.loads(pathlib.Path('pyproject.toml').read_bytes().decode('utf-8')); print('pyproject ok')"
 
   powershell-check:
     name: PowerShell parser and analyzer
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Parse all scripts
         shell: pwsh
@@ -63,9 +65,26 @@ jobs:
           if ($failed) { exit 1 }
           Write-Host "all scripts parse cleanly"
 
+      - name: Parse all scripts (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $failed = $false
+          foreach ($file in Get-ChildItem -Path scripts -Filter *.ps1 -Recurse) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            foreach ($parseError in $errors) {
+              Write-Host "::error file=$($file.FullName)::$($parseError.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "all scripts parse cleanly on Windows PowerShell 5.1"
+
       - name: Install PSScriptAnalyzer
         shell: pwsh
-        run: Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+        run: Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force -Scope CurrentUser -Repository PSGallery
 
       - name: Run PSScriptAnalyzer
         shell: pwsh
@@ -78,10 +97,11 @@ jobs:
   pac-determinism:
     name: PAC determinism
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 

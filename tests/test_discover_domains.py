@@ -260,9 +260,11 @@ class MainTests(unittest.TestCase):
     def test_emit_domain_lines_does_not_edit_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Fixture(tmp)
-            before = open(fixture.domains, encoding="utf-8").read()
+            with open(fixture.domains, encoding="utf-8") as fh:
+                before = fh.read()
             code, output = self._run(fixture, "--emit-domain-lines")
-            after = open(fixture.domains, encoding="utf-8").read()
+            with open(fixture.domains, encoding="utf-8") as fh:
+                after = fh.read()
         self.assertEqual(code, 0)
         self.assertEqual(before, after)
         self.assertIn("adrta.com  # cookies:2 upstream:yes", output)
@@ -272,7 +274,8 @@ class MainTests(unittest.TestCase):
             fixture = Fixture(tmp)
             report = os.path.join(tmp, "report.md")
             code, _ = self._run(fixture, "--out", report)
-            text = open(report, encoding="utf-8").read()
+            with open(report, encoding="utf-8") as fh:
+                text = fh.read()
         self.assertEqual(code, 0)
         self.assertIn("## PRUNE-REVIEW", text)
         self.assertIn("## REVIEW", text)
