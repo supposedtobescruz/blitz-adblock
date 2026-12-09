@@ -110,6 +110,56 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(verify.blocked_domain("ads.example.com.", {"ads.example.com"}))
         self.assertFalse(verify.blocked_domain("example.com.", {"ads.example.com"}))
 
+    def test_hostname_parsing_handles_userinfo(self):
+        result = analyze_lines(
+            [request_line(1, "http://user:pass@ads.doubleclick.net/px.js")],
+            domains={"ads.doubleclick.net"},
+        )
+        self.assertEqual(result["ad_total"], 1)
+        self.assertEqual(verify.classify_result(result), verify.INCONCLUSIVE)
+
+    def test_ipv6_literal_url_does_not_crash(self):
+        result = analyze_lines(
+            [request_line(1, "http://[2001:db8::1]/px.js")], domains=set()
+        )
+        self.assertEqual(result["ad_total"], 0)
+        self.assertEqual(result["blitz_requests"], 0)
+
+    def test_hostless_url_does_not_crash(self):
+        result = analyze_lines([request_line(1, "not a url")], domains=set())
+        self.assertEqual(result["ad_total"], 0)
+
+    def test_notblitz_is_not_a_blitz_host(self):
+        # Old suffix check classified the ad blocker's own test host as Blitz,
+        # which masked a broken install. Only 5 blocked ads + notblitz.gg means
+        # blitz_requests == 0, so the run must FAIL.
+        lines = ad_fixture(5, 5, blitz=0)
+        lines.append(request_line(999, "https://notblitz.gg/app.js"))
+        result = analyze_lines(lines, domains={"ads.example.com"})
+        self.assertEqual(result["blitz_requests"], 0)
+        self.assertEqual(verify.classify_result(result), verify.FAIL)
+
+    def test_uppercase_blitz_host_is_counted(self):
+        result = analyze_lines(
+            [request_line(1, "https://WWW.BLITZ.GG/app.js")], domains=set()
+        )
+        self.assertEqual(result["blitz_requests"], 1)
+        self.assertFalse(verify.is_blitz_host("notblitz.gg"))
+        self.assertTrue(verify.is_blitz_host("cdn.blitzapp.gg"))
+        self.assertTrue(verify.is_blitz_host("iesdev.com"))
+
+    def test_bom_domains_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "domains.txt")
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write("# comment\nads.example.com\n")
+            old_path, old_cache = verify.DOMAINS, verify._DOMAINS_CACHE
+            verify.DOMAINS, verify._DOMAINS_CACHE = path, None
+            try:
+                self.assertIn("ads.example.com", verify.load_blocked_domains())
+            finally:
+                verify.DOMAINS, verify._DOMAINS_CACHE = old_path, old_cache
+
     def test_domains_cache_is_loaded_once(self):
         self.assertIs(verify.load_blocked_domains(), verify.load_blocked_domains())
 

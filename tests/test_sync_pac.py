@@ -182,6 +182,62 @@ class MainIntegrationTests(unittest.TestCase):
     def test_missing_asar_exits_1(self):
         self.assertEqual(self._run(), 1)
 
+    def test_bom_domain_list_regenerates(self):
+        build_asar(self.asar, "1.2.3")
+        with open(self.domains, "w", encoding="utf-8-sig") as fh:
+            fh.write("# bom fixture\nads.example.com\n")
+        self.assertEqual(self._run(), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "blitz.pac")))
+
+    def test_bad_domain_list_exits_1_without_traceback(self):
+        build_asar(self.asar, "1.2.3")
+        with open(self.domains, "w", encoding="utf-8") as fh:
+            fh.write("bad host.com\n")
+        err = io.StringIO()
+        old = sys.argv
+        sys.argv = [
+            "sync_pac.py",
+            "--asar",
+            self.asar,
+            "--domains",
+            self.domains,
+            "--out",
+            self.out,
+        ]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = sync_pac.main()
+        finally:
+            sys.argv = old
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR:", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_non_dict_state_json_is_ignored(self):
+        build_asar(self.asar, "1.2.3")
+        os.makedirs(self.out, exist_ok=True)
+        with open(os.path.join(self.out, ".state.json"), "w", encoding="utf-8") as fh:
+            fh.write("[1, 2, 3]")
+        self.assertEqual(self._run(), 0)
+        with open(os.path.join(self.out, ".state.json"), encoding="utf-8") as fh:
+            self.assertIsInstance(json.load(fh), dict)
+
+
+class DefaultAsarTests(unittest.TestCase):
+    def test_default_asar_path_is_resolved_at_call_time(self):
+        old = os.environ.get("LOCALAPPDATA")
+        os.environ["LOCALAPPDATA"] = os.path.join(os.sep, "tmp", "blitz-lazy")
+        try:
+            expected = os.path.join(
+                os.sep, "tmp", "blitz-lazy", "Programs", "Blitz", "resources", "app.asar"
+            )
+            self.assertEqual(sync_pac.default_asar_path(), expected)
+        finally:
+            if old is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,9 +31,15 @@ sys.path.insert(0, HERE)
 
 from make_pac import compact_pac, data_url, full_pac, load_domains  # noqa: E402
 
-DEFAULT_ASAR = os.path.join(
-    os.environ.get("LOCALAPPDATA", ""), "Programs", "Blitz", "resources", "app.asar"
-)
+def default_asar_path() -> str:
+    """Resolve the installed app.asar from LOCALAPPDATA at call time."""
+    return os.path.join(
+        os.environ.get("LOCALAPPDATA", ""),
+        "Programs",
+        "Blitz",
+        "resources",
+        "app.asar",
+    )
 
 
 def blitz_version(asar_path: str) -> str:
@@ -62,7 +68,7 @@ def file_digest(path: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--asar", default=DEFAULT_ASAR)
+    ap.add_argument("--asar", default=None)
     ap.add_argument("--domains", default=os.path.join(HERE, "..", "domains.txt"))
     ap.add_argument("--out", default=os.path.join(HERE, "..", "build"))
     ap.add_argument("--force", action="store_true")
@@ -73,7 +79,7 @@ def main() -> int:
         if not args.quiet:
             print(message)
 
-    asar = os.path.abspath(args.asar)
+    asar = os.path.abspath(args.asar or default_asar_path())
     out_dir = os.path.abspath(args.out)
     state_path = os.path.join(out_dir, ".state.json")
 
@@ -86,7 +92,11 @@ def main() -> int:
         print("ERROR: cannot read Blitz version: %s" % exc, file=sys.stderr)
         return 1
 
-    domains = load_domains(os.path.abspath(args.domains))
+    try:
+        domains = load_domains(os.path.abspath(args.domains))
+    except (OSError, ValueError) as exc:
+        print("ERROR: %s" % exc, file=sys.stderr)
+        return 1
     if not domains:
         print("ERROR: domain list empty", file=sys.stderr)
         return 1
@@ -98,6 +108,8 @@ def main() -> int:
             with open(state_path, encoding="utf-8") as fh:
                 state = json.load(fh)
         except (OSError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
             state = {}
 
     artifacts = ["blitz.pac", "blitz-min.pac", "blitz-pac-url.txt"]

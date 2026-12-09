@@ -93,6 +93,25 @@ class RegistrableDomainTests(unittest.TestCase):
         self.assertEqual(make_pac.registrable_domain("Example.COM."), "example.com")
         self.assertEqual(make_pac.registrable_domain("ADFORM.NET"), "adform.net")
 
+    def test_ip_literals_returned_unchanged(self):
+        self.assertEqual(make_pac.registrable_domain("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(make_pac.registrable_domain("10.0.0.255"), "10.0.0.255")
+        self.assertEqual(make_pac.registrable_domain("[2001:db8::1]"), "[2001:db8::1]")
+
+    def test_longest_match_wins_over_exception(self):
+        # Synthetic rules: an exact rule longer than the matching exception
+        # must prevail, because the PSL picks the longest match.
+        suffixes = (
+            frozenset({"a.b.example.com"}),
+            frozenset(),
+            frozenset({"b.example.com"}),
+        )
+        self.assertTrue(make_pac.is_public_suffix("a.b.example.com", suffixes))
+        self.assertEqual(
+            make_pac.registrable_domain("a.b.example.com", suffixes),
+            "a.b.example.com",
+        )
+
 
 class LoadDomainsTests(unittest.TestCase):
     def _load(self, text: str) -> list[str]:
@@ -122,6 +141,20 @@ class LoadDomainsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     self._load(bad + "\n")
+
+    def test_ip_literals_rejected_with_name(self):
+        for bad in ("127.0.0.1", "::1", "2001:db8::1"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    self._load(bad + "\n")
+                self.assertIn(bad, str(ctx.exception))
+
+    def test_utf8_bom_is_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "domains.txt")
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write("# comment\nads.example.com\n")
+            self.assertEqual(make_pac.load_domains(path), ["ads.example.com"])
 
 
 class BaseDomainsTests(unittest.TestCase):

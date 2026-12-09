@@ -24,6 +24,7 @@ PAC is percent-encoded into a data: URL.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import re
 import sys
@@ -88,21 +89,49 @@ def _validate_host(host: str) -> None:
             raise ValueError("invalid character in hostname: %s" % host)
 
 
+def _is_ip_literal(host: str) -> bool:
+    """True for IPv4/IPv6 literals (optionally bracketed)."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
 def _public_suffix_length(labels: list[str], suffixes) -> int:
-    """Return how many trailing labels form the public suffix."""
+    """Return how many trailing labels form the public suffix.
+
+    The prevailing rule is the longest match among exact, wildcard and
+    exception rules; ties go to the exception rule. When the prevailing rule is
+    an exception, its leftmost label is removed (PSL algorithm step 5).
+    """
     exact, wildcard, exception = suffixes
     count = len(labels)
-    best = 0
+    best_len = 0
+    best_is_exception = False
     for i in range(count):
         candidate = ".".join(labels[i:])
+        length = count - i
         if candidate in exception:
-            return count - i - 1
+            if length > best_len or (length == best_len and not best_is_exception):
+                best_len = length
+                best_is_exception = True
         if candidate in exact:
-            best = max(best, count - i)
+            if length > best_len or (length == best_len and not best_is_exception):
+                best_len = length
+                best_is_exception = False
+    # A wildcard rule ``*.x`` matches one extra label, so it spans labels(x)+1.
     for i in range(count - 1):
         if ".".join(labels[i + 1:]) in wildcard:
-            best = max(best, count - i)
-    return best or 1  # implicit "*" default rule
+            length = count - i
+            if length > best_len or (length == best_len and not best_is_exception):
+                best_len = length
+                best_is_exception = False
+    if best_len == 0:
+        return 1  # implicit "*" default rule
+    if best_is_exception:
+        return best_len - 1
+    return best_len
 
 
 def is_public_suffix(host: str, suffixes=None) -> bool:
@@ -125,6 +154,8 @@ def registrable_domain(host: str, suffixes=None) -> str:
         dn0qt3r0xannq.cloudfront.net -> dn0qt3r0xannq.cloudfront.net
     """
     host = _normalize_host(host)
+    if _is_ip_literal(host):
+        return host
     _validate_host(host)
     labels = host.split(".")
     rules = load_suffixes() if suffixes is None else suffixes
@@ -135,7 +166,7 @@ def registrable_domain(host: str, suffixes=None) -> str:
 
 
 def load_domains(path: str) -> list[str]:
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         suffixes = load_suffixes()
         seen = set()
         domains = []
@@ -144,6 +175,8 @@ def load_domains(path: str) -> list[str]:
             if not raw or raw.startswith("#"):
                 continue
             domain = _normalize_host(raw)
+            if _is_ip_literal(domain):
+                raise ValueError("IP literal in domain list: %s" % domain)
             _validate_host(domain)
             if is_public_suffix(domain, suffixes):
                 raise ValueError("public suffix in domain list: %s" % domain)

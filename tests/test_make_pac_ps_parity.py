@@ -88,6 +88,13 @@ class MakePacParityTests(unittest.TestCase):
                 )
             self._assert_parity(domains)
 
+    def test_bom_domain_list_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8-sig", newline="\n") as fh:
+                fh.write("# bom fixture\nExample.COM.\nadserver.example.net\n")
+            self._assert_parity(domains)
+
 
 if __name__ == "__main__":
     unittest.main()

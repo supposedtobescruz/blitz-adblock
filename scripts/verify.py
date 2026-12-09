@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", "")
 EXE = os.path.join(LOCALAPPDATA, "Programs", "Blitz", "Blitz.exe")
@@ -44,6 +45,12 @@ TRACKER_SUFFIXES = (
     "connect.facebook.net",
     "bat.bing.com",
     "analytics.tiktok.com",
+)
+
+BLITZ_SUFFIXES = (
+    "blitz.gg",
+    "blitzapp.gg",
+    "iesdev.com",
 )
 
 PASS = "PASS"
@@ -71,7 +78,7 @@ def load_blocked_domains() -> frozenset:
     """Load domains.txt once and cache it for the rest of the process."""
     global _DOMAINS_CACHE
     if _DOMAINS_CACHE is None:
-        with open(DOMAINS, encoding="utf-8") as fh:
+        with open(DOMAINS, encoding="utf-8-sig") as fh:
             _DOMAINS_CACHE = frozenset(
                 d.strip().lower().rstrip(".")
                 for d in fh
@@ -94,6 +101,12 @@ def is_tracker(host: str) -> bool:
     return any(host == suffix or host.endswith("." + suffix) for suffix in TRACKER_SUFFIXES)
 
 
+def is_blitz_host(host: str) -> bool:
+    """True only on a label boundary: www.blitz.gg yes, notblitz.gg no."""
+    host = host.lower().rstrip(".")
+    return any(host == suffix or host.endswith("." + suffix) for suffix in BLITZ_SUFFIXES)
+
+
 def analyze(path: str, domains=None) -> dict:
     blocked = load_blocked_domains() if domains is None else domains
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -113,15 +126,14 @@ def analyze(path: str, domains=None) -> dict:
     ad_failing_ids = set()
     ad_ids = {}
     for src_id, url in ids.items():
-        try:
-            host = url.split("/")[2].split(":")[0]
-        except IndexError:
+        host = urllib.parse.urlsplit(url).hostname
+        if not host:
             continue
         if is_tracker(host):
             tracker += 1
         elif blocked_domain(host, blocked):
             ad_ids[src_id] = url
-        elif host.endswith(("blitz.gg", "blitzapp.gg", "iesdev.com")):
+        elif is_blitz_host(host):
             blitz += 1
 
     for line in data.splitlines():
