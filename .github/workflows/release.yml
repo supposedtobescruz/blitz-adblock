@@ -42,6 +42,43 @@ jobs:
           $lines | Set-Content -LiteralPath build/installer/SHA256SUMS.txt -Encoding ascii
           Get-Content build/installer/SHA256SUMS.txt
 
+      # Pre-publish gate: every binary is submitted to VirusTotal BEFORE
+      # the release is created/published, so the hashes are queryable by
+      # anyone and no release ships as "unknown" to VT. Links go into the
+      # release notes. Requires the VT_API_KEY repository secret.
+      - name: Submit binaries to VirusTotal
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          $apiKey = $env:VT_API_KEY
+          if ([string]::IsNullOrWhiteSpace($apiKey)) { throw 'VT_API_KEY secret is not set; refusing to publish binaries that were not submitted to VirusTotal' }
+          $delaySec = 16
+          if ($env:VT_SUBMIT_DELAY_SEC) { $delaySec = [int]$env:VT_SUBMIT_DELAY_SEC }
+          $files = Get-ChildItem build/installer -Filter 'BlitzNoAds-*.exe' | Sort-Object Name
+          if ($files.Count -eq 0) { throw 'no installer binaries found to submit to VirusTotal' }
+          $links = @()
+          foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $submitted = $false
+            $lastError = ''
+            for ($attempt = 1; $attempt -le 3 -and -not $submitted; $attempt++) {
+              try {
+                $resp = Invoke-RestMethod -Method Post -Uri 'https://www.virustotal.com/api/v3/files' -Headers @{ 'x-apikey' = $apiKey } -Form @{ file = $file } -TimeoutSec 120
+                if ($resp.data.id) { $submitted = $true } else { $lastError = 'empty response from VirusTotal' }
+              }
+              catch { $lastError = $_.Exception.Message }
+              if (-not $submitted -and $attempt -lt 3) { Start-Sleep -Seconds 15 }
+            }
+            if (-not $submitted) { throw "VirusTotal submit failed for $($file.Name) after 3 attempts: $lastError" }
+            $link = "- $($file.Name): https://www.virustotal.com/gui/file/$hash"
+            $links += $link
+            Write-Host "submitted $($file.Name) sha256=$hash analysis=$($resp.data.id)"
+            Start-Sleep -Seconds $delaySec
+          }
+          $notes = @('', '## VirusTotal', '', 'Binaries were submitted to VirusTotal before publishing. Query the SHA256 hash to see the scan report:', '') + $links
+          ($notes -join "`n") | Set-Content -LiteralPath build/installer/vt-release-notes.txt -Encoding utf8 -NoNewline
+
       - name: Attach installer to the release
         shell: pwsh
         env:
@@ -50,7 +87,10 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --repo "${{ github.repository }}" --title "BlitzNoAds $tag" --notes "BlitzNoAds installer binaries for $tag. Verify your download against SHA256SUMS.txt. The binaries are currently unsigned and SmartScreen may warn."
+            $vtNotes = ''
+            if (Test-Path build/installer/vt-release-notes.txt) { $vtNotes = Get-Content build/installer/vt-release-notes.txt -Raw }
+            $notes = "BlitzNoAds installer binaries for $tag. Verify your download against SHA256SUMS.txt. The binaries are currently unsigned and SmartScreen may warn.`n$vtNotes"
+            gh release create $tag --repo "${{ github.repository }}" --title "BlitzNoAds $tag" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw "failed to create release $tag" }
           }
           gh release upload $tag build/installer/BlitzNoAds-*.exe build/installer/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
