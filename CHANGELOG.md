@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Nothing yet.
 
+## [0.1.2] - 2026-12-10
+
+### Fixed
+
+- Elevated-binary trust (#43): Clean runs the installed `uninstall.ps1` only
+  when all three installed scripts hash-match its embedded copies; otherwise
+  it extracts and runs the embedded copies from the app directory (never
+  `%TEMP%`). Setup re-hashes every extracted `scripts\*` file against the
+  payload manifest immediately before spawning `install.ps1` or the launcher
+  and aborts visibly on any mismatch.
+- Heuristic surface (#60): installer/product PowerShell spawns and created
+  shortcut/Run arguments use `RemoteSigned` (plus `NonInteractive` on
+  non-interactive spawns) instead of `Bypass`; install-location (per-user
+  `%LOCALAPPDATA%`) and IFEO-in-`install.ps1` decisions are documented in
+  `docs/av-friendly-roadmap-2026-12-09.md`.
+- Wiring-state shortcut lookup resolves 8.3 short paths to their long form
+  so entries seeded with short-form paths still match enumerated shortcuts.
+
 ## [0.1.1] - 2026-12-10
 
 Patch release: installer identity stamping, launcher/watch/wiring fixes
