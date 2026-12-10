@@ -31,7 +31,10 @@ namespace BlitzNoAds
 {
     internal static class Setup
     {
-        // Kept in sync with pyproject.toml by hand; shown in the GUI footer.
+        // Fallback shown in the GUI footer when the payload is unreadable.
+        // scripts\build_installer.ps1 fails the build when this drifts from
+        // the pyproject.toml version (the generated AssemblyInfo file cannot
+        // be used here: this file declares its own assembly attributes).
         internal const string Version = "0.1.0";
 
         [STAThread]

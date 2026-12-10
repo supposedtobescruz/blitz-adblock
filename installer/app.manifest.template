@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Template consumed by scripts/build_installer.ps1 (installer/app.manifest.template).
+     The build substitutes the per-exe assemblyIdentity name, the 4-part
+     assembly version and the requested execution level, then hands the
+     generated manifest to csc.exe via /win32manifest. -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity
-      name="BlitzNoAds.Setup"
-      version="1.0.0.0"
+      name="__ASSEMBLY_IDENTITY_NAME__"
+      version="__ASSEMBLY_VERSION__"
       processorArchitecture="*"
       type="win32" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="__EXECUTION_LEVEL__" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

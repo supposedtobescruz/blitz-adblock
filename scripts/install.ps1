@@ -76,6 +76,38 @@ catch {
     Write-InstallLog "WARNING: could not read installer preferences: $($_.Exception.Message)"
 }
 
+# --- hermetic test overrides ---------------------------------------------------
+# Tests run Setup --silent against a temp install dir; without redirection
+# install.ps1 would write the REAL Desktop/Start Menu shortcuts, Run value
+# retarget, uninstall key, and HKLM IFEO entries pointing into the temp dir
+# (deleted when the test ends). BLITZ_NOADS_TEST_* env vars redirect every
+# mutating step into temp locations. Explicit parameters still win.
+$testOverrides = $false
+if (-not $PSBoundParameters.ContainsKey('DesktopDir') -and $env:BLITZ_NOADS_TEST_DESKTOP_DIR) {
+    $DesktopDir = $env:BLITZ_NOADS_TEST_DESKTOP_DIR; $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('StartMenuDir') -and $env:BLITZ_NOADS_TEST_STARTMENU_DIR) {
+    $StartMenuDir = $env:BLITZ_NOADS_TEST_STARTMENU_DIR; $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('ShortcutDirs') -and $env:BLITZ_NOADS_TEST_SHORTCUT_DIRS) {
+    $ShortcutDirs = @($env:BLITZ_NOADS_TEST_SHORTCUT_DIRS -split ';' | Where-Object { $_ }); $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('UninstallKeyPath') -and $env:BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH) {
+    $UninstallKeyPath = $env:BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH; $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('BlitzInstallDir') -and $env:BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR) {
+    $BlitzInstallDir = $env:BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR; $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('SkipAutostart') -and $env:BLITZ_NOADS_TEST_SKIP_AUTOSTART -eq '1') {
+    $SkipAutostart = $true; $testOverrides = $true
+}
+if (-not $PSBoundParameters.ContainsKey('SkipIfeo') -and $env:BLITZ_NOADS_TEST_SKIP_IFEO -eq '1') {
+    $SkipIfeo = $true; $testOverrides = $true
+}
+if ($testOverrides) {
+    Write-InstallLog 'hermetic test overrides active (BLITZ_NOADS_TEST_* env)'
+}
+
 # --- fatal payload check -----------------------------------------------------
 $launcher = Join-Path $Base 'launch_noads.ps1'
 $retarget = Join-Path $Base 'retarget_shortcuts.ps1'
