@@ -46,4 +46,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" build/installer/BlitzNoAds-*.exe build/installer/SHA256SUMS.txt --clobber
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo "${{ github.repository }}" --title "BlitzNoAds $tag" --notes "BlitzNoAds installer binaries for $tag. Verify your download against SHA256SUMS.txt. The binaries are currently unsigned and SmartScreen may warn."
+            if ($LASTEXITCODE -ne 0) { throw "failed to create release $tag" }
+          }
+          gh release upload $tag build/installer/BlitzNoAds-*.exe build/installer/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
