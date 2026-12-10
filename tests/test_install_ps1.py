@@ -47,11 +47,24 @@ def _ps(command, timeout=180):
 
 
 def _ps_script(path, extra_args, timeout=180):
+    # Product scripts are spawned with RemoteSigned since #60; run the same way
+    # here so unsigned local extraction is covered end to end.
     return _run(
-        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path]
+        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", path]
         + list(extra_args),
         timeout=timeout,
     )
+
+
+def _shortcut_arguments(lnk):
+    script = (
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); "
+        "Write-Output $s.Arguments" % _ps_quote(lnk)
+    )
+    proc = _ps(script)
+    if proc.returncode != 0:
+        raise AssertionError(proc.stdout + proc.stderr)
+    return proc.stdout.strip()
 
 
 def _ps_quote(value):
@@ -133,6 +146,14 @@ def _debugger_value(key_path):
     if proc.returncode != 0:
         raise AssertionError(proc.stdout + proc.stderr)
     return proc.stdout.strip()
+
+
+class InstallScriptPolicyTests(unittest.TestCase):
+    def test_install_script_has_no_executionpolicy_bypass(self):
+        with open(INSTALL, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("-ExecutionPolicy Bypass", text)
+        self.assertIn("-ExecutionPolicy RemoteSigned", text)
 
 
 @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
@@ -220,12 +241,17 @@ class InstallScriptTests(unittest.TestCase):
                 desktop_lnk = os.path.join(desktop_dir, "Blitz (no ads).lnk")
                 self.assertTrue(os.path.isfile(desktop_lnk))
 
-                # The Start Menu folder gets the three expected shortcuts.
+                # The Start Menu folder gets the three expected shortcuts, and
+                # every installer-created command line uses RemoteSigned (#60).
                 for name in START_MENU_NAMES:
+                    lnk_path = os.path.join(start_menu_dir, name)
                     self.assertTrue(
-                        os.path.isfile(os.path.join(start_menu_dir, name)),
+                        os.path.isfile(lnk_path),
                         "missing Start Menu shortcut: %s" % name,
                     )
+                    arguments = _shortcut_arguments(lnk_path)
+                    self.assertIn("RemoteSigned", arguments, name)
+                    self.assertNotIn("Bypass", arguments, name)
 
                 # Uninstall entry exists with the expected values.
                 read = _ps(
@@ -243,6 +269,8 @@ class InstallScriptTests(unittest.TestCase):
                 with open(version_file, encoding="utf-8-sig") as fh:
                     self.assertEqual(fh.read().strip(), _project_version())
                 self.assertIn("uninstall.ps1", values["UninstallString"])
+                self.assertIn("RemoteSigned", values["UninstallString"])
+                self.assertNotIn("Bypass", values["UninstallString"])
             finally:
                 _remove_key(key)
 

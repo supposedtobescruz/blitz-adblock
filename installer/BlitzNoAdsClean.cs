@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32;
 using System.Threading;
@@ -68,13 +69,26 @@ namespace BlitzNoAds
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
 
-            string rootDir = Path.Combine(localAppData, "BlitzNoAds");
-            string appDir = Path.Combine(rootDir, "app");
-            string uninstallScript = Path.Combine(Path.Combine(appDir, "scripts"), "uninstall.ps1");
-            string blitzProgramsDir = Path.Combine(Path.Combine(localAppData, "Programs"), "Blitz");
+            string appDir = GetInstallDir();
+            // Default layout is %LOCALAPPDATA%\BlitzNoAds\app, so the app tree is
+            // the parent. With the test override the override itself is the
+            // tree root: never delete the parent of an arbitrary path.
+            string rootDir = appDir;
+            if (string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR")))
+            {
+                string parent = Path.GetDirectoryName(appDir.TrimEnd(Path.DirectorySeparatorChar));
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    rootDir = parent;
+                }
+            }
+            string scriptsDir = Path.Combine(appDir, "scripts");
+            string uninstallScript = Path.Combine(scriptsDir, "uninstall.ps1");
+            string blitzProgramsDir = GetBlitzInstallDir(localAppData);
             string hardlinkReal = Path.Combine(blitzProgramsDir, "BlitzReal.exe");
             string hardlinkWer = Path.Combine(blitzProgramsDir, "BlitzReal_wer.dll");
-            string startMenuDir = Path.Combine(programs, "BlitzNoAds");
+            string startMenuDir = GetStartMenuDir(programs);
             string cacheRoot = Path.Combine(appData, "Blitz");
             string[] cacheDirs = new string[]
             {
@@ -113,7 +127,7 @@ namespace BlitzNoAds
                 }
                 else
                 {
-                    Console.WriteLine("embedded uninstall: missing (continuing with direct steps only)");
+                    Console.WriteLine("embedded uninstall: missing (installed scripts will not be run)");
                 }
                 Console.WriteLine("done (dry run, nothing changed)");
                 return 0;
@@ -145,17 +159,21 @@ namespace BlitzNoAds
 
             List<string> failures = new List<string>();
 
-            // (1) Run the recorded uninstall script when the extracted app is
-            // present; otherwise fall back to the embedded copies so wiring is
-            // restored even when the app folder was already deleted. Clean has
-            // no hosts-revert prompt, so -RevertHosts is never passed here.
-            string embeddedTempRoot = null;
+            // (1) Prefer the hash-known embedded uninstall copy. The installed
+            // scripts are user-writable, so they are only executed when all
+            // three files still match the embedded bytes. Otherwise the
+            // embedded copies are written into the app scripts directory (never
+            // %TEMP%) and run from there. Clean has no hosts-revert prompt, so
+            // -RevertHosts is never passed here.
+            string testArgs = BuildTestUninstallArgs();
             try
             {
-                if (File.Exists(uninstallScript))
+                bool embeddedAvailable = HasEmbeddedUninstallResources();
+                if (embeddedAvailable && File.Exists(uninstallScript) &&
+                    InstalledScriptsMatchEmbedded(scriptsDir))
                 {
-                    ReportOk("using installed uninstall.ps1: " + uninstallScript);
-                    int code = RunUninstall(uninstallScript, appDir);
+                    ReportOk("using installed uninstall.ps1 (hash verified): " + uninstallScript);
+                    int code = RunUninstall(uninstallScript, scriptsDir, testArgs);
                     if (code == 0)
                     {
                         ReportOk("uninstall.ps1 finished");
@@ -165,25 +183,25 @@ namespace BlitzNoAds
                         ReportWarn("uninstall.ps1 exited with code " + code + "; continuing");
                     }
                 }
-                else if (!HasEmbeddedUninstallResources())
+                else if (!embeddedAvailable)
                 {
-                    ReportWarn("embedded uninstall scripts not available; continuing with direct steps only");
+                    ReportWarn("embedded uninstall scripts not available; refusing to run the installed unverified copy");
                 }
                 else
                 {
-                    embeddedTempRoot = Path.Combine(
-                        Path.GetTempPath(),
-                        "BlitzNoAds-Clean-" + Guid.NewGuid().ToString("N"));
-                    string embeddedScriptsDir = Path.Combine(embeddedTempRoot, "scripts");
-                    Directory.CreateDirectory(embeddedScriptsDir);
-                    WriteEmbeddedResource("UninstallPs1", Path.Combine(embeddedScriptsDir, "uninstall.ps1"));
-                    WriteEmbeddedResource("WiringStatePs1", Path.Combine(embeddedScriptsDir, "wiring_state.ps1"));
-                    WriteEmbeddedResource("HostsRevertPs1", Path.Combine(embeddedScriptsDir, "hosts_revert.ps1"));
-                    string embeddedScript = Path.Combine(embeddedScriptsDir, "uninstall.ps1");
+                    if (File.Exists(uninstallScript))
+                    {
+                        ReportWarn("installed uninstall scripts failed the embedded hash check; using embedded copies");
+                    }
+                    Directory.CreateDirectory(scriptsDir);
+                    WriteEmbeddedResource("UninstallPs1", Path.Combine(scriptsDir, "uninstall.ps1"));
+                    WriteEmbeddedResource("WiringStatePs1", Path.Combine(scriptsDir, "wiring_state.ps1"));
+                    WriteEmbeddedResource("HostsRevertPs1", Path.Combine(scriptsDir, "hosts_revert.ps1"));
+                    string embeddedScript = Path.Combine(scriptsDir, "uninstall.ps1");
                     string statePath = Path.Combine(Path.Combine(appDir, "build"), "wiring-state.json");
-                    ReportOk("using embedded uninstall.ps1: " + embeddedScript);
-                    string extraArgs = "-Base \"" + embeddedScriptsDir + "\" -StatePath \"" + statePath + "\"";
-                    int code = RunUninstall(embeddedScript, embeddedScriptsDir, extraArgs);
+                    ReportOk("using embedded uninstall.ps1 (extracted to app dir): " + embeddedScript);
+                    string extraArgs = "-Base \"" + scriptsDir + "\" -StatePath \"" + statePath + "\"" + testArgs;
+                    int code = RunUninstall(embeddedScript, scriptsDir, extraArgs);
                     if (code == 0)
                     {
                         ReportOk("embedded uninstall.ps1 finished");
@@ -199,14 +217,17 @@ namespace BlitzNoAds
                 ReportFail("uninstall.ps1: " + ex.Message);
                 failures.Add("uninstall.ps1: " + ex.Message);
             }
-            finally
-            {
-                DeleteTempDirQuiet(embeddedTempRoot);
-            }
 
             // (2) Remove only IFEO Debugger values that point at BlitzNoAds.
-            CleanIfeo(IfeoParent + "\\Blitz.exe", failures);
-            CleanIfeo(IfeoWowParent + "\\Blitz.exe", failures);
+            if (SkipIfeoCleanup())
+            {
+                ReportOk("IFEO cleanup skipped by test override");
+            }
+            else
+            {
+                CleanIfeo(IfeoParent + "\\Blitz.exe", failures);
+                CleanIfeo(IfeoWowParent + "\\Blitz.exe", failures);
+            }
 
             // (3) Remove the extra hardlinks; the real Blitz.exe is untouched.
             DeleteHardlinks(hardlinkReal, hardlinkWer, failures);
@@ -287,6 +308,146 @@ namespace BlitzNoAds
             return true;
         }
 
+        private static string GetInstallDir()
+        {
+            // Test/support override: full install dir, mirrors Setup.GetInstallDir.
+            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+            {
+                return Path.GetFullPath(overrideDir.Trim());
+            }
+            return Path.Combine(
+                Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "BlitzNoAds"),
+                "app");
+        }
+
+        private static string GetBlitzInstallDir(string localAppData)
+        {
+            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR");
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+            {
+                return Path.GetFullPath(overrideDir.Trim());
+            }
+            return Path.Combine(Path.Combine(localAppData, "Programs"), "Blitz");
+        }
+
+        private static string GetStartMenuDir(string programs)
+        {
+            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_STARTMENU_DIR");
+            if (!string.IsNullOrWhiteSpace(overrideDir))
+            {
+                return Path.GetFullPath(overrideDir.Trim());
+            }
+            return Path.Combine(programs, "BlitzNoAds");
+        }
+
+        private static bool SkipIfeoCleanup()
+        {
+            string skip = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_SKIP_IFEO");
+            if (!string.IsNullOrEmpty(skip) && skip.Trim() == "1")
+            {
+                return true;
+            }
+            return !string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_IFEO_ROOT_PATH"));
+        }
+
+        private static string BuildTestUninstallArgs()
+        {
+            // Only populated by the hermetic test overrides; a normal run keeps
+            // the installed/embedded defaults of uninstall.ps1.
+            StringBuilder args = new StringBuilder();
+            AppendArgument(args, "-StartMenuDir",
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_STARTMENU_DIR"));
+            AppendArgument(args, "-BlitzInstallDir",
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR"));
+            AppendArgument(args, "-LauncherShortcutName",
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_LAUNCHER_NAME"));
+            string ifeoRoot = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_IFEO_ROOT_PATH");
+            if (string.IsNullOrWhiteSpace(ifeoRoot) && SkipIfeoCleanup())
+            {
+                // A missing throwaway key keeps the spawned uninstall from
+                // reading the real HKLM IFEO roots.
+                ifeoRoot = @"HKCU:\Software\BlitzNoAds-Clean-Test-Ifeo";
+            }
+            AppendArgument(args, "-IfeoRootPath", ifeoRoot);
+            return args.ToString();
+        }
+
+        private static void AppendArgument(StringBuilder builder, string name, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+            if (builder.Length > 0)
+            {
+                builder.Append(' ');
+            }
+            builder.Append(name).Append(" \"").Append(value.Trim()).Append('"');
+        }
+
+        private static bool InstalledScriptsMatchEmbedded(string scriptsDir)
+        {
+            string[] resources = new string[] { "UninstallPs1", "WiringStatePs1", "HostsRevertPs1" };
+            string[] files = new string[] { "uninstall.ps1", "wiring_state.ps1", "hosts_revert.ps1" };
+            for (int i = 0; i < resources.Length; i++)
+            {
+                string path = Path.Combine(scriptsDir, files[i]);
+                if (!File.Exists(path))
+                {
+                    return false;
+                }
+                string embeddedHash = ComputeResourceSha256Hex(resources[i]);
+                if (embeddedHash == null)
+                {
+                    return false;
+                }
+                string installedHash = ComputeFileSha256Hex(path);
+                if (!string.Equals(installedHash, embeddedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static string ComputeFileSha256Hex(string path)
+        {
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                return ComputeStreamSha256Hex(stream);
+            }
+        }
+
+        private static string ComputeResourceSha256Hex(string resourceName)
+        {
+            using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+            {
+                if (stream == null)
+                {
+                    return null;
+                }
+                return ComputeStreamSha256Hex(stream);
+            }
+        }
+
+        private static string ComputeStreamSha256Hex(Stream stream)
+        {
+            using (SHA256 sha256 = SHA256.Create())
+            {
+                byte[] hashBytes = sha256.ComputeHash(stream);
+                StringBuilder builder = new StringBuilder(hashBytes.Length * 2);
+                for (int i = 0; i < hashBytes.Length; i++)
+                {
+                    builder.Append(hashBytes[i].ToString("x2"));
+                }
+                return builder.ToString();
+            }
+        }
+
         private static void WriteEmbeddedResource(string resourceName, string targetPath)
         {
             using (Stream input = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
@@ -295,39 +456,9 @@ namespace BlitzNoAds
                 {
                     throw new InvalidOperationException("embedded resource missing: " + resourceName);
                 }
-                using (FileStream output = new FileStream(targetPath, FileMode.CreateNew, FileAccess.Write))
+                using (FileStream output = new FileStream(targetPath, FileMode.Create, FileAccess.Write))
                 {
                     input.CopyTo(output);
-                }
-            }
-        }
-
-        private static void DeleteTempDirQuiet(string path)
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                return;
-            }
-            try
-            {
-                if (Directory.Exists(path))
-                {
-                    Directory.Delete(path, true);
-                }
-            }
-            catch (Exception)
-            {
-                try
-                {
-                    Thread.Sleep(500);
-                    if (Directory.Exists(path))
-                    {
-                        Directory.Delete(path, true);
-                    }
-                }
-                catch (Exception)
-                {
-                    // Best effort only; a leftover temp folder is harmless.
                 }
             }
         }
@@ -349,7 +480,7 @@ namespace BlitzNoAds
 
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = powershell;
-            info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
+            info.Arguments = "-NoProfile -ExecutionPolicy RemoteSigned -NonInteractive -File \"" + scriptPath + "\"";
             if (!string.IsNullOrEmpty(extraArguments))
             {
                 info.Arguments += " " + extraArguments;
@@ -360,7 +491,10 @@ namespace BlitzNoAds
             }
             else
             {
-                info.WorkingDirectory = Path.GetTempPath();
+                string parent = Path.GetDirectoryName(scriptPath);
+                info.WorkingDirectory = string.IsNullOrEmpty(parent)
+                    ? Environment.CurrentDirectory
+                    : parent;
             }
             info.UseShellExecute = false;
             info.CreateNoWindow = false;
@@ -474,15 +608,27 @@ namespace BlitzNoAds
         {
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallKeyPath, true))
+                string overridePath = Environment.GetEnvironmentVariable(
+                    "BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH");
+                string fullPath = string.IsNullOrWhiteSpace(overridePath)
+                    ? UninstallKeyPath + "\\" + UninstallKeyName
+                    : NormalizeCurrentUserKeyPath(overridePath.Trim());
+                int split = fullPath.LastIndexOf('\\');
+                if (split <= 0)
                 {
-                    if (key == null || key.OpenSubKey(UninstallKeyName, false) == null)
+                    throw new InvalidOperationException("invalid uninstall key path: " + fullPath);
+                }
+                string parentPath = fullPath.Substring(0, split);
+                string leaf = fullPath.Substring(split + 1);
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(parentPath, true))
+                {
+                    if (key == null || key.OpenSubKey(leaf, false) == null)
                     {
                         ReportOk("uninstall registry key not present");
                         return;
                     }
-                    key.DeleteSubKeyTree(UninstallKeyName, false);
-                    ReportOk("deleted uninstall registry key: HKCU\\" + UninstallKeyPath + "\\" + UninstallKeyName);
+                    key.DeleteSubKeyTree(leaf, false);
+                    ReportOk("deleted uninstall registry key: HKCU\\" + fullPath);
                 }
             }
             catch (Exception ex)
@@ -490,6 +636,19 @@ namespace BlitzNoAds
                 ReportFail("uninstall registry key: " + ex.Message);
                 failures.Add("uninstall registry key: " + ex.Message);
             }
+        }
+
+        private static string NormalizeCurrentUserKeyPath(string path)
+        {
+            if (path.StartsWith("HKCU:\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return path.Substring("HKCU:\\".Length).Trim('\\');
+            }
+            if (path.StartsWith("HKEY_CURRENT_USER\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return path.Substring("HKEY_CURRENT_USER\\".Length).Trim('\\');
+            }
+            return path.Trim('\\');
         }
 
         private static void RemoveStartMenu(string startMenuDir, List<string> failures)

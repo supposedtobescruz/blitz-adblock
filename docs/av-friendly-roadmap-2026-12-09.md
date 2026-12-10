@@ -79,3 +79,58 @@ imza sonrası hesaplanmalı.
 - Kalan ML motorları (Bkav, Elastic, Trapmine, SentinelOne, APEX, Tamiza, Varist,
   Sangfor, Symantec): imzalı sürümde çoğu düşer; imzasızda her release FP başvurusu
   gerekir — bu yüzden imzalama hattı (#57) kritik yol üstündedir.
+
+## Decision record — 2026-12-10 (#43, #60)
+
+Scope: heuristic surface reduction without moving the install location or the
+IFEO registration this round. No user-visible behavior change for interactive
+Clean/Setup prompts.
+
+### Install location stays `%LOCALAPPDATA%\BlitzNoAds\app`
+
+Rationale: the payload is per-user data, not a machine-wide service. Staying
+per-user avoids an elevation requirement on every auto-update, keeps shortcuts
+and the Run value in the same user hive that launch-time repair can fix without
+UAC, and lets Clean remain the single elevated entry point. A Program Files
+move would require re-elevating updates, per-machine cleanup of per-user
+shortcuts, and would not by itself remove the unsigned-binary detections.
+Revisit after signing (#57) if a machine-wide install becomes a requirement.
+
+### IFEO writing stays in `scripts/install.ps1`
+
+Rationale: Setup already runs install.ps1 elevated, and the IFEO registration
+is coupled to wrapper deployment and shortcut wiring (two registry views, the
+Debugger value, and the `-SkipIfeo` preference). Moving only the registry write
+into native Setup would split one install step across two languages while
+keeping the same elevated PowerShell child. A full native rewrite is worth
+doing together with the installer port, not as a partial move. The `-SkipIfeo`
+switch and the existing ownership checks (delete only BlitzNoAds values) are
+unchanged.
+
+### PowerShell policy and spawn surface
+
+- Installer-spawned scripts now use `-ExecutionPolicy RemoteSigned`. Extracted
+  local scripts have no Mark-of-the-Web, so RemoteSigned runs them while no
+  longer advertising a policy bypass on the command line (T1059.001 signal).
+  `AllSigned` GPO machines still block; signing (#57) is the long-term fix.
+- `-NonInteractive` is added only where the child cannot prompt: Setup silent
+  and GUI installs, and Clean's uninstall child (Clean collects its own
+  prompts before spawning). The interactive Setup console flow and Clean's
+  SIL/cache prompts keep their current interactivity.
+- Clean no longer extracts embedded scripts to `%TEMP%`. It first uses the
+  installed `scripts\*.ps1` only when all three files match the embedded
+  SHA256; otherwise it writes the embedded copies into
+  `<installDir>\scripts` and runs them from there.
+- Setup re-hashes every extracted `scripts\*` file against the embedded
+  payload `SHA256SUMS.txt` at the spawn choke point (`RunInstaller`), after
+  the console prompt and before `powershell.exe` starts. A mismatch aborts
+  with a visible error and a nonzero exit; the GUI path shares the same
+  choke point. The launch step re-verifies the same set before starting
+  `launch_noads.ps1`.
+
+### Known follow-ups (outside this change's file ownership)
+
+`scripts\make_shortcut.ps1` (desktop launcher) and `scripts\wiring_state.ps1`
+(Run value arguments) still hard-code `-ExecutionPolicy Bypass`. They are
+launch-time artifacts rather than installer children, but should switch to
+RemoteSigned in a follow-up for consistency.

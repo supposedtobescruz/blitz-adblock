@@ -2,7 +2,7 @@
 #
 # The bootstrapper (installer/BlitzNoAdsSetup.cs) extracts the payload to
 # %LOCALAPPDATA%\BlitzNoAds\app and runs this script. It also works standalone
-# from a clone: powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+# from a clone: powershell -ExecutionPolicy RemoteSigned -File scripts\install.ps1
 #
 # Steps:
 #   * verify the payload landmarks (launcher, script, PSL, domains)
@@ -284,21 +284,21 @@ if (-not $SkipShortcuts) {
             $links = @(
                 @{
                     Name        = 'Blitz (no ads)'
-                    Arguments   = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
+                    Arguments   = '-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $launcher + '"'
                     WorkingDir  = $blitzDir
                     Icon        = $blitzExe
                     Description = 'Blitz with ad domains routed to a dead proxy (Blitz process only)'
                 },
                 @{
                     Name        = 'Uninstall BlitzNoAds'
-                    Arguments   = '-NoProfile -ExecutionPolicy Bypass -File "' + $uninstallScript + '"'
+                    Arguments   = '-NoProfile -ExecutionPolicy RemoteSigned -File "' + $uninstallScript + '"'
                     WorkingDir  = $Base
                     Icon        = ''
                     Description = 'Remove the Blitz NoAds shortcuts and wiring'
                 },
                 @{
                     Name        = 'BlitzNoAds Diagnose'
-                    Arguments   = '-NoProfile -ExecutionPolicy Bypass -File "' + $diagnoseScript + '"'
+                    Arguments   = '-NoProfile -ExecutionPolicy RemoteSigned -File "' + $diagnoseScript + '"'
                     WorkingDir  = $Base
                     Icon        = ''
                     Description = 'Print a Blitz NoAds diagnostic report'
@@ -359,7 +359,7 @@ if (-not $SkipUninstallRegister) {
 
         $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $uninstallScript = Join-Path $Base 'uninstall.ps1'
-        $uninstallString = '"' + $powershellExe + '" -NoProfile -ExecutionPolicy Bypass -File "' +
+        $uninstallString = '"' + $powershellExe + '" -NoProfile -ExecutionPolicy RemoteSigned -File "' +
             $uninstallScript + '"'
 
         if ($WhatIf) {

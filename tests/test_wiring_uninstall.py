@@ -25,7 +25,13 @@ POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
 def _run(args, timeout=180):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        args,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
 
 
 def _ps(command, timeout=180):
@@ -43,12 +49,14 @@ def _ps(command, timeout=180):
 
 
 def _ps_script(path, extra_args, timeout=180):
+    # Product scripts are spawned with RemoteSigned since #60; prove the
+    # uninstall/repair scripts still run unsigned from a local checkout.
     return _run(
         [
             POWERSHELL,
             "-NoProfile",
             "-ExecutionPolicy",
-            "Bypass",
+            "RemoteSigned",
             "-File",
             path,
         ]
@@ -153,6 +161,19 @@ class WiringUninstallTests(unittest.TestCase):
         # Never the real "Blitz (no ads)" name: the test must not touch the Desktop.
         return "BlitzWireTest-" + uuid.uuid4().hex
 
+    def _isolation_args(self, tmp):
+        # uninstall.ps1 defaults to the real Start Menu, Blitz hardlink dir and
+        # both HKLM IFEO roots. Redirect all of them so a developer machine with
+        # a real install is never modified by these tests.
+        return [
+            "-StartMenuDir",
+            os.path.join(tmp, "startmenu-never-created"),
+            "-IfeoRootPath",
+            "HKCU:\\Software\\BlitzNoAdsTestIfeo" + uuid.uuid4().hex,
+            "-BlitzInstallDir",
+            os.path.join(tmp, "Blitz"),
+        ]
+
     def test_shortcut_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_blitz_dir = os.path.join(tmp, "Blitz")
@@ -208,7 +229,7 @@ class WiringUninstallTests(unittest.TestCase):
                     "-DryRun",
                     "-LauncherShortcutName",
                     dry_run_name,
-                ],
+                ] + self._isolation_args(tmp),
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
             still_wired = _read_shortcut(lnk)
@@ -226,9 +247,9 @@ class WiringUninstallTests(unittest.TestCase):
                     state_path,
                     "-LauncherShortcutName",
                     dry_run_name,
-                ],
+                ] + self._isolation_args(tmp),
             )
-            self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertEqual(real.returncode, 0, real.stdout + real.stderr)
 
             restored = _read_shortcut(lnk)
             self.assertEqual(_canonical(restored["TargetPath"]), _canonical(fake_exe))
@@ -244,9 +265,9 @@ class WiringUninstallTests(unittest.TestCase):
                     state_path,
                     "-LauncherShortcutName",
                     dry_run_name,
-                ],
+                ] + self._isolation_args(tmp),
             )
-            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertIn("nothing to restore", second.stdout.lower())
 
     def test_run_value_round_trip(self):
@@ -289,9 +310,9 @@ class WiringUninstallTests(unittest.TestCase):
                         harness_key,
                         "-LauncherShortcutName",
                         self._unique_launcher_name(),
-                    ],
+                    ] + self._isolation_args(tmp),
                 )
-                self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+                self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
 
                 self.assertEqual(
                     _read_registry_value(harness_key, value_name),
@@ -339,7 +360,7 @@ class WiringUninstallTests(unittest.TestCase):
                     "-RevertHosts",
                     "-LauncherShortcutName",
                     self._unique_launcher_name(),
-                ],
+                ] + self._isolation_args(tmp),
             )
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertTrue(os.path.exists(state_path))

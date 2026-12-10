@@ -7,6 +7,7 @@ Skipped when the in-box .NET Framework csc.exe is unavailable.
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -81,6 +82,73 @@ def _build(out_dir, *extra):
         + list(extra),
         timeout=240,
     )
+
+
+def _remove_test_keys(env):
+    for name in ("BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH", "BLITZ_NOADS_TEST_IFEO_ROOT_PATH"):
+        key_path = env.get(name)
+        if not key_path:
+            continue
+        _run(
+            [
+                POWERSHELL,
+                "-NoProfile",
+                "-Command",
+                "Remove-Item -LiteralPath '%s' -Recurse -Force -ErrorAction SilentlyContinue"
+                % key_path.replace("'", "''"),
+            ],
+            timeout=60,
+        )
+
+
+def _make_clean_env(tmp, install_root):
+    """Hermetic env for BlitzNoAds-Clean.exe: no real Desktop/Start Menu/
+    hardlink/registry/IFEO target is reachable from the child process."""
+    desktop = os.path.join(tmp, "desktop")
+    startmenu = os.path.join(tmp, "startmenu", "BlitzNoAds")
+    shortcuts = os.path.join(tmp, "shortcuts")
+    blitz_dir = os.path.join(tmp, "Blitz")
+    for path in (desktop, startmenu, shortcuts, blitz_dir):
+        os.makedirs(path)
+    with open(os.path.join(blitz_dir, "Blitz.exe"), "wb"):
+        pass
+    token = uuid.uuid4().hex
+    env = dict(os.environ)
+    env["BLITZ_NOADS_INSTALL_DIR"] = os.path.join(install_root, "BlitzNoAds", "app")
+    env["BLITZ_NOADS_TEST_DESKTOP_DIR"] = desktop
+    env["BLITZ_NOADS_TEST_STARTMENU_DIR"] = startmenu
+    env["BLITZ_NOADS_TEST_SHORTCUT_DIRS"] = shortcuts
+    env["BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH"] = "HKCU:\\Software\\BlitzNoAdsTest" + token
+    env["BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR"] = blitz_dir
+    env["BLITZ_NOADS_TEST_SKIP_AUTOSTART"] = "1"
+    env["BLITZ_NOADS_TEST_SKIP_IFEO"] = "1"
+    env["BLITZ_NOADS_TEST_IFEO_ROOT_PATH"] = (
+        "HKCU:\\Software\\BlitzNoAdsTest" + token + "IFEO"
+    )
+    # The spawned uninstall.ps1 reads the real Desktop for its launcher shortcut;
+    # a GUID name makes that lookup miss without touching the real shortcut.
+    env["BLITZ_NOADS_TEST_LAUNCHER_NAME"] = "BlitzNoAds-Clean-Test-" + token
+    paths = {
+        "desktop": desktop,
+        "startmenu": startmenu,
+        "blitz": blitz_dir,
+    }
+    return env, paths
+
+
+def _prepare_installed_scripts(install_root, tamper_marker=None):
+    app_dir = os.path.join(install_root, "BlitzNoAds", "app")
+    scripts_dir = os.path.join(app_dir, "scripts")
+    os.makedirs(scripts_dir)
+    for name in ("uninstall.ps1", "wiring_state.ps1", "hosts_revert.ps1"):
+        shutil.copy2(os.path.join(ROOT, "scripts", name), os.path.join(scripts_dir, name))
+    if tamper_marker:
+        with open(os.path.join(scripts_dir, "uninstall.ps1"), "a", encoding="utf-8") as fh:
+            fh.write(
+                "\nNew-Item -ItemType File -Force -Path '%s' | Out-Null\n"
+                % tamper_marker.replace("'", "''")
+            )
+    return app_dir
 
 
 @unittest.skipUnless(CSC, "in-box .NET Framework csc.exe is required")
@@ -246,6 +314,132 @@ class InstallerBuildTests(unittest.TestCase):
             silent2 = _run([exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL)
             self.assertEqual(silent2.returncode, 0, silent2.stdout + silent2.stderr)
             _run([POWERSHELL, "-NoProfile", "-Command", "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '" + test_key + "'"], timeout=60)
+
+    def test_setup_rejects_tampered_extracted_script(self):
+        # Issue #43: the console path prompts between extraction and the
+        # elevated install.ps1 spawn. A script swapped in that window must not
+        # run; Setup re-hashes the extracted scripts before spawning.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "installer")
+            build = _build(out_dir, "-NoManifest")
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % _project_version())
+
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            marker = os.path.join(tmp, "tampered-script-ran.txt")
+            env["BLITZ_NOADS_TEST_TAMPER_SCRIPT"] = os.path.join("scripts", "install.ps1")
+            env["BLITZ_NOADS_TEST_TAMPER_MARKER"] = marker
+            try:
+                run = _run(
+                    [exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL
+                )
+                output = run.stdout + run.stderr
+                self.assertNotEqual(run.returncode, 0, output)
+                self.assertIn("extracted script integrity check failed", output)
+                self.assertFalse(
+                    os.path.exists(marker),
+                    "tampered install.ps1 was executed",
+                )
+                self.assertFalse(
+                    os.path.isfile(os.path.join(paths["desktop"], "Blitz (no ads).lnk")),
+                    "install.ps1 ran far enough to create shortcuts",
+                )
+                install_script = os.path.join(
+                    install_root, "BlitzNoAds", "app", "scripts", "install.ps1"
+                )
+                with open(install_script, encoding="utf-8") as fh:
+                    self.assertIn("# tampered", fh.read())
+            finally:
+                _remove_test_keys(env)
+
+    def test_clean_prefers_verified_scripts_and_never_runs_tampered_copy(self):
+        # Issue #43/#60: Clean must use hash-matching installed scripts, else
+        # its embedded copies extracted under the app dir - never %TEMP% - and
+        # never execute a tampered installed uninstall.ps1.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "installer")
+            build = _build(out_dir, "-NoManifest")
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            clean_exe = os.path.join(
+                out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version()
+            )
+
+            temp_prefix = os.path.join(tempfile.gettempdir(), "BlitzNoAds-Clean-*")
+            temp_before = set(glob.glob(temp_prefix))
+
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            blitz_dir = paths["blitz"]
+            try:
+                # (a) Untampered copies match the embedded hashes: Clean runs them.
+                _prepare_installed_scripts(install_root)
+                with open(os.path.join(blitz_dir, "BlitzReal.exe"), "wb"):
+                    pass
+                verified = _run(
+                    [clean_exe, "--silent"],
+                    timeout=180,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+                self.assertIn(
+                    "using installed uninstall.ps1 (hash verified)", verified.stdout
+                )
+                self.assertFalse(
+                    os.path.isdir(os.path.join(install_root, "BlitzNoAds", "app")),
+                    "Clean did not remove the app tree",
+                )
+
+                # (b) Tampered installed copy: embedded scripts run instead and
+                # the tampered file is never executed (no marker).
+                marker = os.path.join(tmp, "tampered-uninstall-ran.txt")
+                app_dir = _prepare_installed_scripts(install_root, tamper_marker=marker)
+                with open(os.path.join(blitz_dir, "BlitzReal.exe"), "wb"):
+                    pass
+                tampered = _run(
+                    [clean_exe, "--silent"],
+                    timeout=180,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                output = tampered.stdout + tampered.stderr
+                self.assertEqual(tampered.returncode, 0, output)
+                self.assertFalse(os.path.exists(marker), "tampered uninstall.ps1 ran")
+                self.assertNotIn("using installed uninstall.ps1", tampered.stdout)
+                self.assertIn(
+                    "using embedded uninstall.ps1 (extracted to app dir):", tampered.stdout
+                )
+                line = [
+                    item
+                    for item in tampered.stdout.splitlines()
+                    if "using embedded uninstall.ps1 (extracted to app dir):" in item
+                ][0]
+                embedded_path = line.split(": ", 1)[1].strip()
+                self.assertTrue(
+                    os.path.normcase(embedded_path).startswith(
+                        os.path.normcase(app_dir) + os.sep
+                    ),
+                    embedded_path,
+                )
+                self.assertFalse(
+                    os.path.normcase(embedded_path).startswith(
+                        os.path.normcase(
+                            os.path.join(tempfile.gettempdir(), "BlitzNoAds-Clean-")
+                        )
+                    ),
+                    "embedded scripts were extracted under %%TEMP%%: %s" % embedded_path,
+                )
+                self.assertFalse(os.path.exists(os.path.join(blitz_dir, "BlitzReal.exe")))
+                self.assertFalse(
+                    os.path.isdir(os.path.join(install_root, "BlitzNoAds", "app"))
+                )
+
+                self.assertEqual(set(glob.glob(temp_prefix)), temp_before)
+            finally:
+                _remove_test_keys(env)
 
     def _assert_exe_metadata(self, expected_products):
         version = _project_version()

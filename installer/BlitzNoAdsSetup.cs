@@ -142,7 +142,12 @@ namespace BlitzNoAds
                     createDesktopShortcut = PromptDesktopShortcut();
                 }
 
-                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null);
+                // The prompt above is an extract-to-run window: a same-user
+                // process could swap scripts in it. RunInstaller re-hashes every
+                // extracted script against the embedded payload manifest before
+                // spawning powershell.exe, so the window no longer matters.
+                ApplyTestScriptTamper(installDir);
+                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null, silent);
                 if (exitCode != 0)
                 {
                     if (!silent && !noGui)
@@ -201,6 +206,30 @@ namespace BlitzNoAds
             if (string.IsNullOrWhiteSpace(answer)) { return true; }
             answer = answer.Trim().ToLowerInvariant();
             return !(answer == "n" || answer == "no");
+        }
+
+        // Test-only hook: simulates an attacker swapping an extracted script in
+        // the window between extraction and the elevated spawn. Production runs
+        // have no BLITZ_NOADS_TEST_TAMPER_SCRIPT set.
+        private static void ApplyTestScriptTamper(string installDir)
+        {
+            string relative = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_TAMPER_SCRIPT");
+            if (string.IsNullOrWhiteSpace(relative)) { return; }
+            string path = Path.Combine(installDir, relative.Trim());
+            if (!File.Exists(path))
+            {
+                throw new FileNotFoundException("test tamper target missing.", path);
+            }
+            StringBuilder extra = new StringBuilder();
+            extra.Append("\r\n# tampered\r\n");
+            string marker = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_TAMPER_MARKER");
+            if (!string.IsNullOrWhiteSpace(marker))
+            {
+                extra.Append("New-Item -ItemType File -Force -Path '")
+                    .Append(marker.Trim().Replace("'", "''"))
+                    .Append("' | Out-Null\r\n");
+            }
+            File.AppendAllText(path, extra.ToString(), new UTF8Encoding(false));
         }
 
         private static bool dryRunReport(Stream payload)
@@ -263,38 +292,8 @@ namespace BlitzNoAds
 
         internal static int VerifyPayloadHashes(ZipArchive archive)
         {
-            ZipArchiveEntry manifestEntry = null;
-            Dictionary<string, ZipArchiveEntry> entriesByPath = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
-            foreach (ZipArchiveEntry entry in archive.Entries)
-            {
-                string normalized = NormalizeEntryPath(entry.FullName);
-                if (normalized.Length == 0) { continue; }
-                entriesByPath[normalized] = entry;
-                if (string.Equals(normalized, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
-                {
-                    manifestEntry = entry;
-                }
-            }
-            if (manifestEntry == null)
-            {
-                throw new InvalidDataException("payload integrity manifest missing (SHA256SUMS.txt); refusing unverified payload");
-            }
-
-            Dictionary<string, string> expectedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            using (Stream manifestStream = manifestEntry.Open())
-            using (StreamReader reader = new StreamReader(manifestStream))
-            {
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (string.IsNullOrWhiteSpace(line)) { continue; }
-                    if (line.Length < 66) { continue; }
-                    string expectedHash = line.Substring(0, 64);
-                    string listedPath = NormalizeEntryPath(line.Substring(66).Trim());
-                    if (listedPath.Length == 0) { continue; }
-                    expectedByPath[listedPath] = expectedHash;
-                }
-            }
+            Dictionary<string, ZipArchiveEntry> entriesByPath;
+            Dictionary<string, string> expectedByPath = ReadPayloadManifest(archive, out entriesByPath);
 
             foreach (string present in entriesByPath.Keys)
             {
@@ -325,6 +324,93 @@ namespace BlitzNoAds
                 verified++;
             }
             return verified;
+        }
+
+        private static Dictionary<string, string> ReadPayloadManifest(
+            ZipArchive archive, out Dictionary<string, ZipArchiveEntry> entriesByPath)
+        {
+            ZipArchiveEntry manifestEntry = null;
+            entriesByPath = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (ZipArchiveEntry entry in archive.Entries)
+            {
+                string normalized = NormalizeEntryPath(entry.FullName);
+                if (normalized.Length == 0) { continue; }
+                entriesByPath[normalized] = entry;
+                if (string.Equals(normalized, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    manifestEntry = entry;
+                }
+            }
+            if (manifestEntry == null)
+            {
+                throw new InvalidDataException("payload integrity manifest missing (SHA256SUMS.txt); refusing unverified payload");
+            }
+
+            Dictionary<string, string> expectedByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (Stream manifestStream = manifestEntry.Open())
+            using (StreamReader reader = new StreamReader(manifestStream))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) { continue; }
+                    if (line.Length < 66) { continue; }
+                    string expectedHash = line.Substring(0, 64);
+                    string listedPath = NormalizeEntryPath(line.Substring(66).Trim());
+                    if (listedPath.Length == 0) { continue; }
+                    expectedByPath[listedPath] = expectedHash;
+                }
+            }
+            return expectedByPath;
+        }
+
+        // Recomputed at spawn time: the extracted scripts sit in a user-writable
+        // directory, so Setup verifies them against the payload manifest right
+        // before every elevated powershell.exe script spawn.
+        internal static void VerifyExtractedScripts(string installDir)
+        {
+            Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("PayloadZip");
+            if (payload == null)
+            {
+                throw new InvalidDataException("embedded payload missing; cannot verify the extracted scripts");
+            }
+            using (payload)
+            using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
+            {
+                Dictionary<string, ZipArchiveEntry> entriesByPath;
+                Dictionary<string, string> expectedByPath = ReadPayloadManifest(archive, out entriesByPath);
+                int verified = 0;
+                foreach (KeyValuePair<string, string> pair in expectedByPath)
+                {
+                    if (!pair.Key.StartsWith("scripts\\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    string fullPath = Path.Combine(installDir, pair.Key);
+                    if (!File.Exists(fullPath))
+                    {
+                        throw new InvalidDataException(
+                            "extracted script missing: " + pair.Key + "; refusing to run the install scripts");
+                    }
+                    string actualHash;
+                    using (FileStream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        actualHash = ComputeStreamSha256Hex(stream);
+                    }
+                    if (!string.Equals(actualHash, pair.Value, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            "extracted script integrity check failed: " + pair.Key +
+                            " (payload hash mismatch); refusing to run the install scripts");
+                    }
+                    verified++;
+                }
+                if (verified == 0)
+                {
+                    throw new InvalidDataException(
+                        "payload manifest lists no scripts; refusing to run the install scripts");
+                }
+            }
         }
 
         internal static string ReadPayloadVersion(Stream payload)
@@ -465,8 +551,10 @@ namespace BlitzNoAds
             catch { }
         }
 
-        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine)
+        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine, bool nonInteractive)
         {
+            VerifyExtractedScripts(installDir);
+
             string powershell = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.System),
                 "WindowsPowerShell\\v1.0\\powershell.exe");
@@ -474,7 +562,9 @@ namespace BlitzNoAds
 
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = powershell;
-            info.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + installScript + "\"";
+            info.Arguments = "-NoProfile -ExecutionPolicy RemoteSigned";
+            if (nonInteractive) { info.Arguments += " -NonInteractive"; }
+            info.Arguments += " -File \"" + installScript + "\"";
             if (skipDesktopShortcut) { info.Arguments += " -SkipDesktopShortcut"; }
             if (skipIfeo) { info.Arguments += " -SkipIfeo"; }
             info.WorkingDirectory = installDir;
@@ -522,6 +612,11 @@ namespace BlitzNoAds
             {
                 throw new FileNotFoundException("launcher missing after install.", launcher);
             }
+            string installDir = Path.GetDirectoryName(Path.GetDirectoryName(installScript));
+            if (!string.IsNullOrEmpty(installDir))
+            {
+                VerifyExtractedScripts(installDir);
+            }
 
             string powershell = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -530,7 +625,7 @@ namespace BlitzNoAds
 
             ProcessStartInfo info = new ProcessStartInfo();
             info.FileName = powershell;
-            info.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + launcher + "\"";
+            info.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File \"" + launcher + "\"";
             info.UseShellExecute = true;
             info.WindowStyle = ProcessWindowStyle.Hidden;
             Process.Start(info);
@@ -1260,7 +1355,7 @@ namespace BlitzNoAds
                     string trimmed = line.Trim();
                     if (trimmed.Length > 110) { trimmed = trimmed.Substring(0, 107) + "..."; }
                     worker.ReportProgress(-2, trimmed);
-                });
+                }, true);
                 e.Result = exitCode;
             }
         }
