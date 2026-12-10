@@ -118,6 +118,32 @@ matches it. Never commit built binaries — releases are built from tags.
 Follow [SECURITY.md](SECURITY.md): report vulnerabilities privately via
 GitHub Security Advisories, and never attach `build\verify-netlog.json`.
 
+## Translations
+
+The English `README.md` is the master document and the authoritative
+version. Translations live beside it as `README.<code>.md` files:
+`tr`, `de`, `es`, `pl`, `pt-BR`, `fr`, `ru`. The detailed manual
+(`docs/README-DETAIL.md`) is English-only by design.
+
+When adding or updating a translation:
+
+- Keep the same structure and order as the master. Code blocks,
+  commands, file paths, file names, and URLs stay byte-identical;
+  only prose and headings are translated.
+- Table-of-contents anchors must be regenerated from the translated
+  headings (GitHub slugger: lowercase, spaces to hyphens, punctuation
+  removed, unicode letters kept).
+- Windows UI strings stay in English quotes (the UI language varies by
+  install); a short localized gloss in parentheses on first use is fine.
+- Every README file starts with the same language-switcher line, with
+  its own language bold and unlinked. Adding a language means updating
+  that line in every `README*.md` file.
+- Each translation carries a note that it may lag behind the English
+  master. When you change the master README's structure, update the
+  translations in the same pull request when you can; a lagging
+  translation with the note is acceptable, a restructured one without
+  the note is not.
+
 ## Refreshing the Public Suffix List
 
 The vendored snapshot is `data/public_suffix_list.dat` (MPL-2.0). Refresh it

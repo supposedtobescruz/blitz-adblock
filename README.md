@@ -1,3 +1,5 @@
+**English** | [Türkçe](README.tr.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Polski](README.pl.md) | [Português (BR)](README.pt-BR.md) | [Français](README.fr.md) | [Русский](README.ru.md)
+
 # blitz-adblock
 
 <p align="center"><img src="assets/candidates/banner-3-shield-only.png" width="920" alt="blitz-adblock banner: red shield with imNOTpayingUbro text and a wilted rose over a blurred Blitz bolt"></p>
