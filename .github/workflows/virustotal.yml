@@ -31,10 +31,11 @@ jobs:
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Scan release assets on VirusTotal
-        continue-on-error: true
         uses: crazy-max/ghaction-virustotal@v5
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
+          files: BlitzNoAds-.*\.exe
           release_id: ${{ github.event.release.id || steps.rel.outputs.id }}
+          reuse_existing_report: true
           request_rate: 4
           update_release_body: true
