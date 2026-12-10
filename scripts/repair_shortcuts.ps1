@@ -63,7 +63,8 @@ function Repair-Shortcut([string]$Path, [string]$StateFile) {
             Write-Host "repaired: $Path"
             $script:repaired++
         }
-        elseif (([IO.Path]::GetFileName($targetPath) -ieq 'powershell.exe') -and
+        elseif (([IO.Path]::GetFileName($targetPath) -ieq 'powershell.exe' -or
+                [IO.Path]::GetFileName($targetPath) -ieq 'pwsh.exe') -and
             (Test-WiringLauncherArguments $arguments) -and
             ($arguments -notmatch '(?i)-BlitzArgs\s')) {
             # Backfill: shortcuts retargeted before argument forwarding

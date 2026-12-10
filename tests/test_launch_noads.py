@@ -376,9 +376,9 @@ class LauncherParserTests(unittest.TestCase):
         # Blitz.exe and BlitzReal.exe mains can coexist under IFEO; picking
         # only the oldest would judge (and kill) the wrong instance.
         source = _read_launcher()
-        self.assertIn("function Get-BlitzMainProcesses", source)
+        self.assertIn("function Get-BlitzMainProcessSet", source)
         self.assertNotIn("Select-Object -First 1", source)
-        self.assertIn("function Close-BlitzMainProcesses", source)
+        self.assertIn("function Close-BlitzMainProcessSet", source)
         self.assertIn("foreach ($target in $targets)", source)
         self.assertIn("Test-BlitzInstancesNeedPacRestart $running $pacWritten", source)
         self.assertIn("Test-BlitzInstanceHasLiveProxy $instance", source)

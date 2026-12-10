@@ -196,7 +196,7 @@ function Get-PythonMissingMessage {
     return $message
 }
 
-function Get-BlitzMainProcesses {
+function Get-BlitzMainProcessSet {
     # The IFEO wrapper launches the real exe as BlitzReal.exe, so both names are
     # the app. Direct launches without the wrapper still use Blitz.exe. With
     # IFEO a Blitz.exe main and a BlitzReal.exe main can coexist, so ALL main
@@ -235,7 +235,7 @@ function Test-BlitzInstanceHasLiveProxy($Process) {
     return (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))
 }
 
-function Close-BlitzMainProcesses($Processes) {
+function Close-BlitzMainProcessSet($Processes) {
     # Stops every given main process (and its tree), then waits until no
     # Blitz main process remains. Coexisting Blitz.exe/BlitzReal.exe mains
     # must all be gone before a relaunch, not just the oldest one.
@@ -245,11 +245,11 @@ function Close-BlitzMainProcesses($Processes) {
         & taskkill /F /T /PID $target.ProcessId 2>$null | Out-Null
     }
     for ($i = 0; $i -lt 30; $i++) {
-        if (@(Get-BlitzMainProcesses).Count -eq 0) { break }
+        if (@(Get-BlitzMainProcessSet).Count -eq 0) { break }
         Start-Sleep -Milliseconds 500
     }
     try {
-        $remaining = @(Get-BlitzMainProcesses)
+        $remaining = @(Get-BlitzMainProcessSet)
     }
     catch {
         # Unknown is not success: log it and continue with the launch attempt.
@@ -406,7 +406,7 @@ if (-not $UseLocalProxy) {
     # --- make sure every running instance actually uses the PAC -----------
     # With IFEO several mains can coexist; a single PAC-less or stale
     # instance means the restart path applies to all of them.
-    $running = @(Get-BlitzMainProcesses)
+    $running = @(Get-BlitzMainProcessSet)
     if ($running.Count -gt 0) {
         $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
         if (-not (Test-BlitzInstancesNeedPacRestart $running $pacWritten)) {
@@ -425,14 +425,14 @@ if (-not $UseLocalProxy) {
         }
         $reason = if ($anyPacless) { 'without PAC' } else { 'with an outdated PAC' }
         Write-LauncherLog "restarting Blitz (pid $runningPids) $reason"
-        Close-BlitzMainProcesses $running
+        Close-BlitzMainProcessSet $running
     }
 }
 else {
     # A running proxy-mode Blitz is reused only when its recorded loopback
     # port still accepts connections. Otherwise the old proxy is gone and
     # Blitz is already fail-closed, so restart both.
-    $running = @(Get-BlitzMainProcesses)
+    $running = @(Get-BlitzMainProcessSet)
     if ($running.Count -gt 0) {
         $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
         $allLiveProxy = $true
@@ -451,7 +451,7 @@ else {
             exit 0
         }
         Write-LauncherLog "restarting Blitz (pid $runningPids) without a live local proxy on every instance"
-        Close-BlitzMainProcesses $running
+        Close-BlitzMainProcessSet $running
     }
 }
 

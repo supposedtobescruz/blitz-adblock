@@ -608,6 +608,54 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
             self.assertIn("--seeded", after["Arguments"])
 
 
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not available")
+    def test_repair_backfills_args_for_pwsh_targeted_shortcut(self):
+        # CI runners may resolve POWERSHELL to pwsh.exe; a previously
+        # retargeted shortcut can legitimately target pwsh.exe instead of
+        # powershell.exe and must still be recognized for backfill.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, _fake_exe = _make_fake_blitz(tmp)
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            launcher = os.path.join(SCRIPTS, "launch_noads.ps1")
+            old_args = (
+                '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass '
+                '-File "%s"' % launcher
+            )
+            _create_shortcut(lnk, shutil.which("pwsh"), old_args, fake_dir, "old")
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            _write_state(
+                state_path,
+                [
+                    {
+                        "path": lnk,
+                        "targetPath": os.path.join(fake_dir, "Blitz.exe"),
+                        "arguments": "--autostart --seeded",
+                        "workingDirectory": fake_dir,
+                        "iconLocation": "",
+                        "description": "orig",
+                    }
+                ],
+                [],
+            )
+            result = _ps_script(
+                REPAIR,
+                [
+                    "-Base", SCRIPTS,
+                    "-ShortcutDirs", shortcuts_dir,
+                    "-StatePath", state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = _read_shortcut(lnk)
+            self.assertIn("-BlitzArgs", after["Arguments"])
+            self.assertIn("--seeded", after["Arguments"])
+
+
 class RunValueIntegrationTests(unittest.TestCase):
     """Run values are exercised only under a throwaway HKCU GUID key."""
 
