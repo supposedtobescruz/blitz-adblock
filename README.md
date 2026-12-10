@@ -206,6 +206,8 @@ limitations and live A/B results are in the detailed manual.
 - [docs/av-friendly-roadmap-2026-12-09.md](docs/av-friendly-roadmap-2026-12-09.md)
   — antivirus/SmartScreen reduction roadmap (signing decision, release
   transparency, VirusTotal results).
+- [docs/winget.md](docs/winget.md) — winget submission notes: manifest
+  decisions, validation evidence, MOTW test status, PR checklist.
 - [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) ·
   [SECURITY.md](SECURITY.md)
 
