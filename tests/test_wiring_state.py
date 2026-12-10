@@ -603,9 +603,10 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             after = _read_shortcut(lnk)
-            self.assertIn("-BlitzArgs", after["Arguments"])
-            self.assertIn("--autostart", after["Arguments"])
-            self.assertIn("--seeded", after["Arguments"])
+            diag = "repair output:\n%s\nshortcut: %r" % (result.stdout + result.stderr, after)
+            self.assertIn("-BlitzArgs", after["Arguments"], diag)
+            self.assertIn("--autostart", after["Arguments"], diag)
+            self.assertIn("--seeded", after["Arguments"], diag)
 
 
     @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
@@ -652,8 +653,9 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             after = _read_shortcut(lnk)
-            self.assertIn("-BlitzArgs", after["Arguments"])
-            self.assertIn("--seeded", after["Arguments"])
+            diag = "repair output:\n%s\nshortcut: %r" % (result.stdout + result.stderr, after)
+            self.assertIn("-BlitzArgs", after["Arguments"], diag)
+            self.assertIn("--seeded", after["Arguments"], diag)
 
 
 class RunValueIntegrationTests(unittest.TestCase):
