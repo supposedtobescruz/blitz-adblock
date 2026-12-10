@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -129,6 +130,15 @@ def _make_fake_blitz(tmp):
     with open(fake_exe, "wb") as fh:
         fh.write(b"")
     return fake_blitz_dir, fake_exe
+
+
+def _powershell_path():
+    if os.path.isabs(POWERSHELL):
+        return POWERSHELL
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    return os.path.join(
+        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
 
 
 def _summary_counts(proc):
@@ -343,6 +353,380 @@ class WiringResilienceTests(unittest.TestCase):
             after = _read_shortcut(lnk)
             self.assertEqual(_canonical(after["TargetPath"]), _canonical(original["TargetPath"]))
             self.assertEqual(after["Arguments"], original["Arguments"])
+
+
+class ExactMatchAndForwardingHelperTests(unittest.TestCase):
+    """Pure helpers in wiring_state.ps1 (no shortcuts, no registry)."""
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def _run_lines(self, lines):
+        script = "\n".join(
+            [". %s" % _quote(WIRING_STATE)] + lines
+        )
+        proc = _ps(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def _value(self, stdout, prefix):
+        for line in stdout.splitlines():
+            if line.startswith(prefix):
+                return line[len(prefix):]
+        self.fail("no %s line in output: %r" % (prefix, stdout))
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_exact_leaf_filename_match(self):
+        cases = [
+            (r"C:\Fake\Blitz.exe", "True"),
+            (r"c:\fake\blitzreal.EXE", "True"),
+            (r"C:\Fake\NotBlitz.exe", "False"),
+            (r"C:\Fake\Blitz.exe.bak", "False"),
+            (r"C:\Fake\Blitz.exe\Other.exe", "False"),
+            ("Blitz.exe", "True"),
+            ("", "False"),
+        ]
+        lines = [
+            "Write-Output ('LEAF%d:' + (Test-BlitzExecutablePath %s))"
+            % (index, _quote(value))
+            for index, (value, _expected) in enumerate(cases)
+        ]
+        out = self._run_lines(lines)
+        for index, (_value_in, expected) in enumerate(cases):
+            self.assertEqual(
+                self._value(out, "LEAF%d:" % index), expected, "case %d" % index
+            )
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_run_value_parts_preserve_arguments_verbatim(self):
+        cases = [
+            ('"C:\\Program Files\\Blitz\\Blitz.exe" --autostart --flag="a b"',
+             "True:--autostart --flag=\"a b\""),
+            (r"C:\Blitz\Blitz.exe --autostart", "True:--autostart"),
+            (r"C:\Program Files\Blitz\Blitz.exe --autostart", "True:--autostart"),
+            ('"C:\\Fake\\NotBlitz.exe" --x', "False:"),
+            ('"C:\\Fake\\Other.exe" --path=C:\\Fake\\Blitz.exe', "False:"),
+            (r"C:\Fake\BlitzReal.exe --x", "True:--x"),
+            ('"C:\\Fake\\Blitz.exe"', "True:"),
+        ]
+        lines = []
+        for index, (value, _expected) in enumerate(cases):
+            lines.append(
+                "$p = Get-RunValueBlitzParts %s" % _quote(value)
+            )
+            lines.append(
+                "Write-Output ('RUN%d:' + $p.IsBlitz + ':' + $p.Arguments)"
+                % index
+            )
+        out = self._run_lines(lines)
+        for index, (_value_in, expected) in enumerate(cases):
+            self.assertEqual(
+                self._value(out, "RUN%d:" % index), expected, "case %d" % index
+            )
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_launcher_arguments_forwarding_and_crlf_limitation(self):
+        lines = [
+            "$base = Get-WiringLauncherArguments -Launcher 'C:\\fake\\launch_noads.ps1'",
+            "Write-Output ('BASE_HAS_BLITZARGS:' + ($base -match '-BlitzArgs'))",
+            "$fwd = Get-WiringLauncherArguments -Launcher 'C:\\fake\\launch_noads.ps1' "
+            "-OriginalArguments '--autostart --flag=\"a b\"'",
+            "Write-Output ('FWD:' + $fwd)",
+            # Pinned limitation: CR/LF arguments cannot be forwarded safely
+            # on a command line and are dropped instead of corrupted.
+            '$crlf = Get-WiringLauncherArguments -Launcher \'C:\\fake\\launch_noads.ps1\' '
+            '-OriginalArguments "a`r`nb"',
+            "Write-Output ('CRLF_HAS_BLITZARGS:' + ($crlf -match '-BlitzArgs'))",
+        ]
+        out = self._run_lines(lines)
+        self.assertEqual(self._value(out, "BASE_HAS_BLITZARGS:"), "False")
+        self.assertIn('-BlitzArgs "--autostart --flag=\\"a b\\""', out)
+        self.assertEqual(self._value(out, "CRLF_HAS_BLITZARGS:"), "False")
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_quoted_argument_matches_launcher_algorithm(self):
+        cases = [
+            (r"C:\repo\scripts\watch_update.py", r'"C:\repo\scripts\watch_update.py"'),
+            ("C:\\Program Files\\Blitz\\", '"C:\\Program Files\\Blitz\\\\"'),
+            ('C:\\a"b\\', r'"C:\a\"b\\"'),
+            ("", '""'),
+        ]
+        lines = [
+            "Write-Output ('QUOTE%d:' + (ConvertTo-WiringQuotedArgument %s))"
+            % (index, _quote(value))
+            for index, (value, _expected) in enumerate(cases)
+        ]
+        out = self._run_lines(lines)
+        for index, (_value_in, expected) in enumerate(cases):
+            self.assertEqual(
+                self._value(out, "QUOTE%d:" % index), expected, "case %d" % index
+            )
+
+    @unittest.skipUnless(POWERSHELL, "PowerShell is required")
+    def test_launcher_arguments_detection_uses_file_token(self):
+        lines = [
+            "Write-Output ('DET1:' + (Test-WiringLauncherArguments "
+            "'-File \"C:\\x\\launch_noads.ps1\" -BlitzArgs \"--autostart\"'))",
+            "Write-Output ('DET2:' + (Test-WiringLauncherArguments "
+            "'--path=C:\\x\\launch_noads.ps1'))",
+            "Write-Output ('DET3:' + (Test-WiringLauncherArguments "
+            "'-NoProfile -File C:\\x\\launch_noads.ps1'))",
+        ]
+        out = self._run_lines(lines)
+        self.assertEqual(self._value(out, "DET1:"), "True")
+        self.assertEqual(self._value(out, "DET2:"), "False")
+        self.assertEqual(self._value(out, "DET3:"), "True")
+
+
+class RetargetExactMatchAndForwardingTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_notblitz_shortcut_is_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, _fake_exe = _make_fake_blitz(tmp)
+            not_blitz = os.path.join(fake_dir, "NotBlitz.exe")
+            with open(not_blitz, "wb") as fh:
+                fh.write(b"")
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "NotBlitz.lnk")
+            _create_shortcut(lnk, not_blitz, "--x", fake_dir, "orig")
+            original = _read_shortcut(lnk)
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            result = _ps_script(
+                RETARGET,
+                [
+                    "-Base", SCRIPTS,
+                    "-ShortcutDirs", shortcuts_dir,
+                    "-StatePath", state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("0 change(s)", result.stdout)
+            after = _read_shortcut(lnk)
+            self.assertEqual(_canonical(after["TargetPath"]), _canonical(original["TargetPath"]))
+            self.assertEqual(after["Arguments"], original["Arguments"])
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_original_shortcut_args_forwarded_on_retarget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, fake_exe = _make_fake_blitz(tmp)
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            original_args = '--autostart --flag="a b"'
+            _create_shortcut(lnk, fake_exe, original_args, fake_dir, "orig")
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            result = _ps_script(
+                RETARGET,
+                [
+                    "-Base", SCRIPTS,
+                    "-ShortcutDirs", shortcuts_dir,
+                    "-StatePath", state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = _read_shortcut(lnk)
+            self.assertIn("powershell", after["TargetPath"].lower())
+            self.assertIn("launch_noads.ps1", after["Arguments"])
+            self.assertIn("-BlitzArgs", after["Arguments"])
+            self.assertIn("--autostart", after["Arguments"])
+            self.assertIn("--flag=", after["Arguments"])
+            self.assertIn("a b", after["Arguments"])
+            state = _read_state(state_path)
+            self.assertEqual(len(state["shortcuts"]), 1)
+            self.assertEqual(state["shortcuts"][0]["arguments"], original_args)
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_repair_forwards_original_shortcut_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, fake_exe = _make_fake_blitz(tmp)
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            _create_shortcut(lnk, fake_exe, "--autostart", fake_dir, "orig")
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            result = _ps_script(
+                REPAIR,
+                [
+                    "-Base", SCRIPTS,
+                    "-ShortcutDirs", shortcuts_dir,
+                    "-StatePath", state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = _read_shortcut(lnk)
+            self.assertIn("launch_noads.ps1", after["Arguments"])
+            self.assertIn("-BlitzArgs", after["Arguments"])
+            self.assertIn("--autostart", after["Arguments"])
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_repair_backfills_args_for_previously_retargeted_shortcut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, _fake_exe = _make_fake_blitz(tmp)
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            lnk = os.path.join(shortcuts_dir, "Blitz.lnk")
+            launcher = os.path.join(SCRIPTS, "launch_noads.ps1")
+            old_args = (
+                '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass '
+                '-File "%s"' % launcher
+            )
+            _create_shortcut(lnk, _powershell_path(), old_args, fake_dir, "old")
+
+            state_path = os.path.join(tmp, "wiring-state.json")
+            _write_state(
+                state_path,
+                [
+                    {
+                        "path": lnk,
+                        "targetPath": os.path.join(fake_dir, "Blitz.exe"),
+                        "arguments": "--autostart --seeded",
+                        "workingDirectory": fake_dir,
+                        "iconLocation": "",
+                        "description": "orig",
+                    }
+                ],
+                [],
+            )
+            result = _ps_script(
+                REPAIR,
+                [
+                    "-Base", SCRIPTS,
+                    "-ShortcutDirs", shortcuts_dir,
+                    "-StatePath", state_path,
+                    "-SkipAutostart",
+                ],
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            after = _read_shortcut(lnk)
+            self.assertIn("-BlitzArgs", after["Arguments"])
+            self.assertIn("--autostart", after["Arguments"])
+            self.assertIn("--seeded", after["Arguments"])
+
+
+class RunValueIntegrationTests(unittest.TestCase):
+    """Run values are exercised only under a throwaway HKCU GUID key."""
+
+    def _guid_run_key(self):
+        name = "BlitzNoAdsTest-" + uuid.uuid4().hex
+        return name, "HKCU:\\Software\\" + name + "\\Run", "HKCU:\\Software\\" + name
+
+    def _setup_run_values(self, run_key, values):
+        commands = ["New-Item -Path %s -Force | Out-Null" % _quote(run_key)]
+        for value_name, value in values.items():
+            commands.append(
+                "New-ItemProperty -Path %s -Name %s -Value %s "
+                "-PropertyType String -Force | Out-Null"
+                % (_quote(run_key), _quote(value_name), _quote(value))
+            )
+        proc = _ps("\n".join(commands))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def _read_run_value(self, run_key, value_name):
+        proc = _ps(
+            "Write-Output ('VALUE:' + (Get-ItemProperty -Path %s).%s)"
+            % (_quote(run_key), value_name)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for line in proc.stdout.splitlines():
+            if line.startswith("VALUE:"):
+                return line[len("VALUE:"):]
+        self.fail("no VALUE line in output: %r" % proc.stdout)
+
+    def _remove_guid_key(self, parent_key):
+        _ps("Remove-Item -Path %s -Recurse -Force" % _quote(parent_key))
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_run_value_args_preserved_and_non_blitz_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, fake_exe = _make_fake_blitz(tmp)
+            not_blitz = os.path.join(fake_dir, "NotBlitz.exe")
+            other_exe = os.path.join(fake_dir, "Other.exe")
+            blitz_value = '"%s" --autostart --flag="a b"' % fake_exe
+            not_blitz_value = '"%s" --x' % not_blitz
+            arg_text_value = '"%s" --path=%s' % (other_exe, fake_exe)
+            _name, run_key, parent_key = self._guid_run_key()
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            state_path = os.path.join(tmp, "wiring-state.json")
+            self._setup_run_values(
+                run_key,
+                {
+                    "BlitzVal": blitz_value,
+                    "NotBlitzVal": not_blitz_value,
+                    "ArgTextVal": arg_text_value,
+                },
+            )
+            try:
+                result = _ps_script(
+                    RETARGET,
+                    [
+                        "-Base", SCRIPTS,
+                        "-ShortcutDirs", shortcuts_dir,
+                        "-StatePath", state_path,
+                        "-RunKeyPath", run_key,
+                    ],
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                updated = self._read_run_value(run_key, "BlitzVal")
+                self.assertIn("launch_noads.ps1", updated)
+                self.assertIn("-BlitzArgs", updated)
+                self.assertIn("--autostart", updated)
+                self.assertIn("--flag=", updated)
+                self.assertIn("a b", updated)
+                self.assertEqual(
+                    self._read_run_value(run_key, "NotBlitzVal"), not_blitz_value
+                )
+                self.assertEqual(
+                    self._read_run_value(run_key, "ArgTextVal"), arg_text_value
+                )
+                state = _read_state(state_path)
+                saved = {e["name"]: e["value"] for e in state.get("runValues") or []}
+                self.assertEqual(saved.get("BlitzVal"), blitz_value)
+            finally:
+                self._remove_guid_key(parent_key)
+
+    @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
+    def test_repair_backfills_run_value_args_from_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir, fake_exe = _make_fake_blitz(tmp)
+            launcher = os.path.join(SCRIPTS, "launch_noads.ps1")
+            old_value = (
+                '"%s" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass '
+                '-File "%s"' % (_powershell_path(), launcher)
+            )
+            original_value = '"%s" --autostart --seeded' % fake_exe
+            _name, run_key, parent_key = self._guid_run_key()
+            shortcuts_dir = os.path.join(tmp, "shortcuts")
+            os.makedirs(shortcuts_dir)
+            state_path = os.path.join(tmp, "wiring-state.json")
+            _write_state(
+                state_path,
+                [],
+                [{"name": "BlitzVal", "value": original_value}],
+            )
+            self._setup_run_values(run_key, {"BlitzVal": old_value})
+            try:
+                result = _ps_script(
+                    REPAIR,
+                    [
+                        "-Base", SCRIPTS,
+                        "-ShortcutDirs", shortcuts_dir,
+                        "-StatePath", state_path,
+                        "-RunKeyPath", run_key,
+                    ],
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                updated = self._read_run_value(run_key, "BlitzVal")
+                self.assertIn("-BlitzArgs", updated)
+                self.assertIn("--autostart", updated)
+                self.assertIn("--seeded", updated)
+            finally:
+                self._remove_guid_key(parent_key)
 
 
 if __name__ == "__main__":

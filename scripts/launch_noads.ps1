@@ -196,32 +196,69 @@ function Get-PythonMissingMessage {
     return $message
 }
 
-function Get-BlitzMainProcess {
+function Get-BlitzMainProcesses {
     # The IFEO wrapper launches the real exe as BlitzReal.exe, so both names are
-    # the app. Direct launches without the wrapper still use Blitz.exe.
-    Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
+    # the app. Direct launches without the wrapper still use Blitz.exe. With
+    # IFEO a Blitz.exe main and a BlitzReal.exe main can coexist, so ALL main
+    # processes are returned (oldest first); callers must not assume one
+    # instance. An empty result is an empty array.
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
-        Sort-Object CreationDate |
-        Select-Object -First 1
+        Sort-Object CreationDate)
+    return $processes
 }
 
-function Close-BlitzMainProcess($Process) {
-    if (-not $Process) { return }
-    & taskkill /F /T /PID $Process.ProcessId 2>$null | Out-Null
+function Test-BlitzInstancesNeedPacRestart($Processes, $PacWritten) {
+    # True when any main instance lacks the PAC switch or was started before
+    # the current PAC file was written. No instances means nothing to restart.
+    foreach ($instance in @($Processes)) {
+        if ($null -eq $instance) { continue }
+        if (-not (Test-CommandLineHasProxySwitch $instance.CommandLine 'proxy-pac-url')) {
+            return $true
+        }
+        if ($instance.CreationDate -lt $PacWritten) { return $true }
+    }
+    return $false
+}
+
+function Test-BlitzInstanceHasLiveProxy($Process) {
+    # True only when this instance carries --proxy-server=127.0.0.1:<port>
+    # with a value and that loopback port still accepts connections.
+    if ($null -eq $Process) { return $false }
+    if (-not (Test-CommandLineHasProxySwitch $Process.CommandLine 'proxy-server')) {
+        return $false
+    }
+    $proxyMatch = [regex]::Match(
+        $Process.CommandLine, '--proxy-server=127\.0\.0\.1:(\d+)',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $proxyMatch.Success) { return $false }
+    return (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))
+}
+
+function Close-BlitzMainProcesses($Processes) {
+    # Stops every given main process (and its tree), then waits until no
+    # Blitz main process remains. Coexisting Blitz.exe/BlitzReal.exe mains
+    # must all be gone before a relaunch, not just the oldest one.
+    $targets = @($Processes | Where-Object { $null -ne $_ })
+    if ($targets.Count -eq 0) { return }
+    foreach ($target in $targets) {
+        & taskkill /F /T /PID $target.ProcessId 2>$null | Out-Null
+    }
     for ($i = 0; $i -lt 30; $i++) {
-        if (-not (Get-Process -Name Blitz, BlitzReal -ErrorAction SilentlyContinue)) { break }
+        if (@(Get-BlitzMainProcesses).Count -eq 0) { break }
         Start-Sleep -Milliseconds 500
     }
     try {
-        $remaining = Get-BlitzMainProcess
+        $remaining = @(Get-BlitzMainProcesses)
     }
     catch {
         # Unknown is not success: log it and continue with the launch attempt.
         Write-LauncherLog "WARNING: could not verify Blitz termination: $($_.Exception.Message)"
         return
     }
-    if ($remaining) {
-        Write-FatalError ("could not stop running Blitz (pid " + $remaining.ProcessId +
+    if ($remaining.Count -gt 0) {
+        $remainingPids = ($remaining | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-FatalError ("could not stop running Blitz (pid " + $remainingPids +
             '); close it manually and rerun')
     }
 }
@@ -366,46 +403,55 @@ if (-not $UseLocalProxy) {
     }
     $pacWritten = (Get-Item $pacUrlFile).LastWriteTime
 
-    # --- make sure the running instance actually uses the PAC -------------
-    $running = Get-BlitzMainProcess
-    if ($running) {
-        $hasPac = Test-CommandLineHasProxySwitch $running.CommandLine 'proxy-pac-url'
-        $stalePac = $running.CreationDate -lt $pacWritten
-        if ($hasPac -and -not $stalePac) {
-            Write-LauncherLog "Blitz already running with PAC (pid $($running.ProcessId))"
+    # --- make sure every running instance actually uses the PAC -----------
+    # With IFEO several mains can coexist; a single PAC-less or stale
+    # instance means the restart path applies to all of them.
+    $running = @(Get-BlitzMainProcesses)
+    if ($running.Count -gt 0) {
+        $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
+        if (-not (Test-BlitzInstancesNeedPacRestart $running $pacWritten)) {
+            Write-LauncherLog "Blitz already running with PAC (pid $runningPids)"
             if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
                 Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
                 Show-WarningDialog 'A cache clear is pending, but Blitz is already running. Restart Blitz through this launcher to apply it.'
             }
             exit 0
         }
-        $reason = if (-not $hasPac) { 'without PAC' } else { 'with an outdated PAC' }
-        Write-LauncherLog "restarting Blitz (pid $($running.ProcessId)) $reason"
-        Close-BlitzMainProcess $running
+        $anyPacless = $false
+        foreach ($instance in $running) {
+            if (-not (Test-CommandLineHasProxySwitch $instance.CommandLine 'proxy-pac-url')) {
+                $anyPacless = $true
+            }
+        }
+        $reason = if ($anyPacless) { 'without PAC' } else { 'with an outdated PAC' }
+        Write-LauncherLog "restarting Blitz (pid $runningPids) $reason"
+        Close-BlitzMainProcesses $running
     }
 }
 else {
     # A running proxy-mode Blitz is reused only when its recorded loopback
     # port still accepts connections. Otherwise the old proxy is gone and
     # Blitz is already fail-closed, so restart both.
-    $running = Get-BlitzMainProcess
-    if ($running) {
-        if (Test-CommandLineHasProxySwitch $running.CommandLine 'proxy-server') {
-            $proxyMatch = [regex]::Match(
-                $running.CommandLine, '--proxy-server=127\.0\.0\.1:(\d+)',
-                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-            if ($proxyMatch.Success -and
-                (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))) {
-                Write-LauncherLog "Blitz already running with local proxy (pid $($running.ProcessId))"
-                if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
-                    Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
-                    Show-WarningDialog 'A cache clear is pending, but Blitz is already running. Restart Blitz through this launcher to apply it.'
-                }
-                exit 0
+    $running = @(Get-BlitzMainProcesses)
+    if ($running.Count -gt 0) {
+        $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
+        $allLiveProxy = $true
+        foreach ($instance in $running) {
+            if (-not (Test-BlitzInstanceHasLiveProxy $instance)) {
+                $allLiveProxy = $false
+                break
             }
         }
-        Write-LauncherLog "restarting Blitz (pid $($running.ProcessId)) without a live local proxy"
-        Close-BlitzMainProcess $running
+        if ($allLiveProxy) {
+            Write-LauncherLog "Blitz already running with local proxy (pid $runningPids)"
+            if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
+                Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
+                Show-WarningDialog 'A cache clear is pending, but Blitz is already running. Restart Blitz through this launcher to apply it.'
+            }
+            exit 0
+        }
+        Write-LauncherLog "restarting Blitz (pid $runningPids) without a live local proxy on every instance"
+        Close-BlitzMainProcesses $running
     }
 }
 

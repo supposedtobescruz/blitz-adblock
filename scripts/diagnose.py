@@ -58,15 +58,17 @@ TAIL_LINES = 5
 # below stays format-tolerant and unit-testable without a real Blitz.
 # The IFEO wrapper launches the real exe as BlitzReal.exe; both names are Blitz.
 PS_QUERY = r"""
-$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
-    Sort-Object CreationDate |
-    Select-Object -First 1
-if (-not $p) { Write-Output 'NONE'; exit 0 }
-Write-Output ('PID: ' + $p.ProcessId)
-Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
-Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
-Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server=(?:"[^"]+"|[^\s"]+)'))
+    Sort-Object CreationDate)
+if ($procs.Count -eq 0) { Write-Output 'NONE'; exit 0 }
+foreach ($p in $procs) {
+    Write-Output ('PID: ' + $p.ProcessId)
+    Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
+    Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
+    Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server=(?:"[^"]+"|[^\s"]+)'))
+    Write-Output '---'
+}
 """
 
 
@@ -133,26 +135,61 @@ def tail_lines(path: str, count: int = TAIL_LINES, limit: int = TAIL_BYTES) -> l
     return lines[-count:] if count > 0 else []
 
 
-def parse_main_process(text: str) -> dict | None:
-    """Parse the PS_QUERY block. None when no main process was reported."""
+def _flag_value(text_value: str | None) -> bool:
+    return bool(text_value) and text_value.lower() in ("true", "1")
+
+
+def parse_main_processes(text: str) -> list[dict]:
+    """Parse every PS_QUERY block (one per main process, oldest first).
+
+    With IFEO a Blitz.exe main and a BlitzReal.exe main can coexist, so the
+    query reports all of them. A legacy single block without the ``---``
+    separator parses as a one-element list. Empty list when no main process
+    was reported.
+    """
     if not text:
-        return None
-    pid = re.search(r"(?im)^\s*PID:\s*(\d+)\s*$", text)
-    if not pid:
-        return None
-    created = re.search(r"(?im)^\s*CREATED:\s*(.+?)\s*$", text)
-    pac = re.search(r"(?im)^\s*PAC:\s*(true|false|1|0)\s*$", text)
-    server = re.search(r"(?im)^\s*SERVER:\s*(true|false|1|0)\s*$", text)
+        return []
+    processes: list[dict] = []
+    current: dict | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "---":
+            current = None
+            continue
+        match = re.match(r"PID:\s*(\d+)\s*$", stripped, re.IGNORECASE)
+        if match:
+            current = {
+                "pid": int(match.group(1)),
+                "created": "",
+                "has_pac": False,
+                "has_proxy_server": False,
+            }
+            processes.append(current)
+            continue
+        if current is None:
+            continue
+        match = re.match(r"CREATED:\s*(.+?)\s*$", stripped, re.IGNORECASE)
+        if match:
+            current["created"] = match.group(1)
+            continue
+        match = re.match(r"PAC:\s*(true|false|1|0)\s*$", stripped, re.IGNORECASE)
+        if match:
+            current["has_pac"] = _flag_value(match.group(1))
+            continue
+        match = re.match(r"SERVER:\s*(true|false|1|0)\s*$", stripped, re.IGNORECASE)
+        if match:
+            current["has_proxy_server"] = _flag_value(match.group(1))
+    return processes
 
-    def flag(match) -> bool:
-        return bool(match) and match.group(1).lower() in ("true", "1")
 
-    return {
-        "pid": int(pid.group(1)),
-        "created": created.group(1) if created else "",
-        "has_pac": flag(pac),
-        "has_proxy_server": flag(server),
-    }
+def parse_main_process(text: str) -> dict | None:
+    """Parse the first PS_QUERY block. None when no main process was reported.
+
+    Kept for callers that only need one instance; prefer
+    :func:`parse_main_processes` when every coexisting main matters.
+    """
+    processes = parse_main_processes(text)
+    return processes[0] if processes else None
 
 
 def query_main_process(timeout: float = 15.0) -> str | None:
@@ -227,13 +264,29 @@ def collect_running(text: str | None) -> list[str]:
         lines.append("  no Blitz main process running")
         return lines
 
-    info = parse_main_process(text)
-    if info is None:
+    infos = parse_main_processes(text)
+    if not infos:
         lines.append("  unknown (%s)" % _first_line(stripped))
         return lines
-    lines.append("  pid %d, started %s" % (info["pid"], info["created"] or "unknown"))
-    lines.append("  --proxy-pac-url: %s" % _yesno(info["has_pac"]))
-    lines.append("  --proxy-server: %s" % _yesno(info["has_proxy_server"]))
+    if len(infos) == 1:
+        info = infos[0]
+        lines.append("  pid %d, started %s" % (info["pid"], info["created"] or "unknown"))
+        lines.append("  --proxy-pac-url: %s" % _yesno(info["has_pac"]))
+        lines.append("  --proxy-server: %s" % _yesno(info["has_proxy_server"]))
+        return lines
+    # Multiple mains can coexist (Blitz.exe + BlitzReal.exe under IFEO);
+    # list every instance so a PAC-less one is not hidden behind the oldest.
+    lines.append("  %d Blitz main processes running" % len(infos))
+    for info in infos:
+        lines.append(
+            "  pid %d, started %s, --proxy-pac-url: %s, --proxy-server: %s"
+            % (
+                info["pid"],
+                info["created"] or "unknown",
+                _yesno(info["has_pac"]),
+                _yesno(info["has_proxy_server"]),
+            )
+        )
     return lines
 
 

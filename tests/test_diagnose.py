@@ -60,6 +60,20 @@ RUNNING_WITH_PROXY = (
     "PAC: False\n"
     "SERVER: True\n"
 )
+# Oldest PAC'd main plus a younger PAC-less main (IFEO coexistence shape,
+# blocks separated by the query's '---' line).
+RUNNING_TWO_MAINS = (
+    "PID: 4242\n"
+    "CREATED: 2026-12-08T10:00:00\n"
+    "PAC: True\n"
+    "SERVER: False\n"
+    "---\n"
+    "PID: 4343\n"
+    "CREATED: 2026-12-08T10:05:00\n"
+    "PAC: False\n"
+    "SERVER: False\n"
+    "---\n"
+)
 POWERSHELL_FAILURE = "Get-CimInstance : Access is denied.\nAt line:1 char:1\n"
 
 
@@ -96,6 +110,27 @@ class ParseMainProcessTests(unittest.TestCase):
 
     def test_powershell_failure_text_parses_to_none(self):
         self.assertIsNone(diagnose.parse_main_process(POWERSHELL_FAILURE))
+
+    def test_two_mains_parse_to_two_entries_oldest_first(self):
+        infos = diagnose.parse_main_processes(RUNNING_TWO_MAINS)
+        self.assertEqual([info["pid"] for info in infos], [4242, 4343])
+        self.assertTrue(infos[0]["has_pac"])
+        self.assertFalse(infos[1]["has_pac"])
+
+    def test_single_block_parses_to_one_entry(self):
+        infos = diagnose.parse_main_processes(RUNNING_WITH_PAC)
+        self.assertEqual(len(infos), 1)
+        self.assertEqual(infos[0]["pid"], 4242)
+
+    def test_no_main_text_parses_to_empty_list(self):
+        self.assertEqual(diagnose.parse_main_processes("NONE"), [])
+        self.assertEqual(diagnose.parse_main_processes(""), [])
+        self.assertEqual(diagnose.parse_main_processes(POWERSHELL_FAILURE), [])
+
+    def test_parse_main_process_still_returns_first(self):
+        info = diagnose.parse_main_process(RUNNING_TWO_MAINS)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["pid"], 4242)
 
 
 class ProxySwitchValueTests(unittest.TestCase):
@@ -178,6 +213,14 @@ class CollectRunningTests(unittest.TestCase):
     def test_query_failure_is_unknown(self):
         out = "\n".join(diagnose.collect_running(None))
         self.assertIn("unknown (powershell query failed)", out)
+
+    def test_two_mains_lists_every_instance(self):
+        out = "\n".join(diagnose.collect_running(RUNNING_TWO_MAINS))
+        self.assertIn("2 Blitz main processes running", out)
+        self.assertIn("pid 4242", out)
+        self.assertIn("pid 4343", out)
+        self.assertIn("--proxy-pac-url: yes", out)
+        self.assertIn("--proxy-pac-url: no", out)
 
 
 class FixtureTests(unittest.TestCase):
@@ -375,6 +418,10 @@ class CimSnippetTests(unittest.TestCase):
     def test_process_query_accepts_both_exe_names(self):
         # The IFEO wrapper launches the real exe as BlitzReal.exe.
         self.assertIn("Name='Blitz.exe' OR Name='BlitzReal.exe'", diagnose.PS_QUERY)
+
+    def test_process_query_lists_all_mains_not_oldest_only(self):
+        self.assertNotIn("Select-Object -First 1", diagnose.PS_QUERY)
+        self.assertIn("foreach ($p in $procs)", diagnose.PS_QUERY)
 
 
 if __name__ == "__main__":

@@ -149,6 +149,85 @@ class ReadSinceTests(unittest.TestCase):
             self.assertEqual(offset, os.path.getsize(path))
 
 
+class BootWindowTests(unittest.TestCase):
+    """Phase-1 precedence spans chunks: a non-final none must not win."""
+
+    def _poll(self, chunks, *, alive=True, boot_seconds=150, poll_seconds=4):
+        state = {"now": 1000.0, "reads": 0, "remaining": list(chunks)}
+
+        def read_chunk():
+            state["reads"] += 1
+            return state["remaining"].pop(0) if state["remaining"] else []
+
+        def sleep_fn(seconds):
+            state["now"] += seconds
+
+        verdict, closed = watch_update.poll_boot_window(
+            read_chunk=read_chunk,
+            has_pids=lambda: alive,
+            sleep_fn=sleep_fn,
+            clock_fn=lambda: state["now"],
+            poll_seconds=poll_seconds,
+            boot_seconds=boot_seconds,
+        )
+        return verdict, closed, state
+
+    def test_none_then_found_in_later_chunk_is_update(self):
+        verdict, closed, state = self._poll([[NO_UPDATE_LINE], [UPDATE_LINE]])
+        self.assertEqual(verdict, "update")
+        self.assertFalse(closed)
+        self.assertEqual(state["reads"], 2)
+
+    def test_update_beats_none_in_later_chunk_within_window(self):
+        verdict, closed, _ = self._poll(
+            [[NO_UPDATE_LINE], [], [UPDATE_LINE]], boot_seconds=60
+        )
+        self.assertEqual(verdict, "update")
+        self.assertFalse(closed)
+
+    def test_none_only_window_expires_as_none(self):
+        verdict, closed, state = self._poll(
+            [[NO_UPDATE_LINE]] * 40, boot_seconds=20, poll_seconds=4
+        )
+        self.assertEqual(verdict, "none")
+        self.assertFalse(closed)
+        self.assertGreater(state["reads"], 1)
+
+    def test_update_first_chunk_returns_immediately(self):
+        verdict, closed, state = self._poll([[UPDATE_LINE]], boot_seconds=150)
+        self.assertEqual(verdict, "update")
+        self.assertFalse(closed)
+        self.assertEqual(state["reads"], 1)
+
+    def test_app_closed_before_any_verdict(self):
+        verdict, closed, _ = self._poll([[]], alive=False)
+        self.assertIsNone(verdict)
+        self.assertTrue(closed)
+
+    def test_app_closed_after_none_keeps_none_and_marks_closed(self):
+        calls = {"reads": 0}
+
+        def read_chunk():
+            calls["reads"] += 1
+            return [NO_UPDATE_LINE] if calls["reads"] == 1 else []
+
+        verdict, closed = watch_update.poll_boot_window(
+            read_chunk=read_chunk,
+            has_pids=lambda: calls["reads"] < 2,
+            sleep_fn=lambda seconds: None,
+            clock_fn=lambda: 1000.0,
+            poll_seconds=4,
+            boot_seconds=150,
+        )
+        self.assertEqual(verdict, "none")
+        self.assertTrue(closed)
+
+    def test_no_verdict_window_expires_undecided(self):
+        verdict, closed, _ = self._poll([[]] * 40, boot_seconds=12, poll_seconds=4)
+        self.assertIsNone(verdict)
+        self.assertFalse(closed)
+
+
 class DefaultPathTests(unittest.TestCase):
     def test_missing_env_is_absolute_and_not_found(self):
         with mock.patch.dict(os.environ):

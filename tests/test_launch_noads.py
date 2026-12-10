@@ -204,6 +204,98 @@ class PacUrlValidationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")
+class MultiInstancePacDecisionTests(unittest.TestCase):
+    """Two coexisting mains: any PAC-less/stale instance needs the restart."""
+
+    def test_any_pacless_or_stale_instance_needs_restart(self):
+        source = _read_launcher()
+        switch_fn = extract_function(source, "Test-CommandLineHasProxySwitch")
+        decision_fn = extract_function(source, "Test-BlitzInstancesNeedPacRestart")
+        pac_line = (
+            "'--proxy-pac-url=\"data:application/x-ns-proxy-autoconfig,abc\""
+            " --disable-quic'"
+        )
+        snippet = [
+            switch_fn,
+            decision_fn,
+            "$pacWritten = New-Object DateTime 2026, 6, 1, 0, 0, 0",
+            # Oldest PAC'd and fresh at PAC time; youngest has no PAC at all.
+            "$oldestPac = [pscustomobject]@{ ProcessId = 111; "
+            "CommandLine = " + pac_line + "; "
+            "CreationDate = New-Object DateTime 2026, 6, 2, 0, 0, 0 }",
+            "$youngestPacless = [pscustomobject]@{ ProcessId = 222; "
+            "CommandLine = '--disable-quic'; "
+            "CreationDate = New-Object DateTime 2026, 6, 3, 0, 0, 0 }",
+            "$youngestPac = [pscustomobject]@{ ProcessId = 223; "
+            "CommandLine = " + pac_line + "; "
+            "CreationDate = New-Object DateTime 2026, 6, 3, 0, 0, 0 }",
+            # PAC'd but started before the current PAC file was written.
+            "$stalePac = [pscustomobject]@{ ProcessId = 224; "
+            "CommandLine = " + pac_line + "; "
+            "CreationDate = New-Object DateTime 2026, 1, 1, 0, 0, 0 }",
+            "Write-Output ('MIXED:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($oldestPac, $youngestPacless) $pacWritten))",
+            "Write-Output ('ALLFRESH:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($oldestPac, $youngestPac) $pacWritten))",
+            "Write-Output ('STALE:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($stalePac) $pacWritten))",
+            "Write-Output ('NONE:' + (Test-BlitzInstancesNeedPacRestart "
+            "@() $pacWritten))",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_snippet(tmp, snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(_output_line(result.stdout, "MIXED:"), "True")
+        self.assertEqual(_output_line(result.stdout, "ALLFRESH:"), "False")
+        self.assertEqual(_output_line(result.stdout, "STALE:"), "True")
+        self.assertEqual(_output_line(result.stdout, "NONE:"), "False")
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
+class MultiInstanceProxyDecisionTests(unittest.TestCase):
+    """Reuse requires a live local proxy on every instance."""
+
+    def test_instance_live_proxy_check(self):
+        source = _read_launcher()
+        loopback_fn = extract_function(source, "Test-LoopbackPort")
+        switch_fn = extract_function(source, "Test-CommandLineHasProxySwitch")
+        live_fn = extract_function(source, "Test-BlitzInstanceHasLiveProxy")
+        snippet = [
+            loopback_fn,
+            switch_fn,
+            live_fn,
+            "$listener = New-Object System.Net.Sockets.TcpListener("
+            "[System.Net.IPAddress]::Loopback, 0)",
+            "$listener.Start()",
+            "$port = $listener.LocalEndpoint.Port",
+            "$live = [pscustomobject]@{ ProcessId = 111; "
+            "CommandLine = ('--proxy-server=127.0.0.1:' + $port + ' --disable-quic') }",
+            # A just-released ephemeral port is dead (port 9 may accept
+            # connections on some machines, so never assume it is closed).
+            "$probe = New-Object System.Net.Sockets.TcpListener("
+            "[System.Net.IPAddress]::Loopback, 0)",
+            "$probe.Start()",
+            "$deadPort = $probe.LocalEndpoint.Port",
+            "$probe.Stop()",
+            "$dead = [pscustomobject]@{ ProcessId = 222; "
+            "CommandLine = ('--proxy-server=127.0.0.1:' + $deadPort + ' --disable-quic') }",
+            "$pacless = [pscustomobject]@{ ProcessId = 333; "
+            "CommandLine = '--disable-quic' }",
+            "Write-Output ('LIVE:' + (Test-BlitzInstanceHasLiveProxy $live))",
+            "Write-Output ('NOPROXY:' + (Test-BlitzInstanceHasLiveProxy $pacless))",
+            "$listener.Stop()",
+            "Write-Output ('DEADPORT:' + (Test-BlitzInstanceHasLiveProxy $dead))",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_snippet(tmp, snippet)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(_output_line(result.stdout, "LIVE:"), "True")
+        self.assertEqual(_output_line(result.stdout, "NOPROXY:"), "False")
+        # The released ephemeral port is not listening in this snippet.
+        self.assertEqual(_output_line(result.stdout, "DEADPORT:"), "False")
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
 @unittest.skipUnless(
     os.path.basename(sys.executable).lower() == "python.exe",
     "a real python.exe is needed for the cache-acceptance test",
@@ -279,7 +371,17 @@ class LauncherParserTests(unittest.TestCase):
         # With IFEO the real app process is BlitzReal.exe.
         source = _read_launcher()
         self.assertIn("Name='Blitz.exe' OR Name='BlitzReal.exe'", source)
-        self.assertIn("Get-Process -Name Blitz, BlitzReal", source)
+
+    def test_process_query_lists_all_mains_not_oldest_only(self):
+        # Blitz.exe and BlitzReal.exe mains can coexist under IFEO; picking
+        # only the oldest would judge (and kill) the wrong instance.
+        source = _read_launcher()
+        self.assertIn("function Get-BlitzMainProcesses", source)
+        self.assertNotIn("Select-Object -First 1", source)
+        self.assertIn("function Close-BlitzMainProcesses", source)
+        self.assertIn("foreach ($target in $targets)", source)
+        self.assertIn("Test-BlitzInstancesNeedPacRestart $running $pacWritten", source)
+        self.assertIn("Test-BlitzInstanceHasLiveProxy $instance", source)
 
     def test_proxy_port_file_wiring(self):
         source = _read_launcher()

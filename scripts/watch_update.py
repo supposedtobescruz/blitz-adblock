@@ -4,8 +4,8 @@
 Started (hidden) by launch_noads.ps1 right after Blitz is launched. It tails the
 Blitz app log for the updater verdict:
 
-  * "Update ... is not available"  -> no update, exit immediately (typically
-     within a few seconds of the launch).
+  * "Update ... is not available"  -> no update (possibly after the rest of
+     the boot window; an update marker anywhere in the window wins).
   * "Found version ..." / download -> update in progress, keep watching.
 
 While an update is pending it polls the installed app.asar version. When the
@@ -81,14 +81,16 @@ UPDATE_FOUND = ("found version", "downloading update", "update downloaded", "upd
 # One CIM query, same output shape as diagnose.PS_QUERY so the parser is shared.
 # The IFEO wrapper launches the real exe as BlitzReal.exe; both names are Blitz.
 PS_MAIN_PROCESS = r"""
-$p = Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
-    Sort-Object CreationDate |
-    Select-Object -First 1
-if (-not $p) { Write-Output 'NONE'; exit 0 }
-Write-Output ('PID: ' + $p.ProcessId)
-Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
-Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
+    Sort-Object CreationDate)
+if ($procs.Count -eq 0) { Write-Output 'NONE'; exit 0 }
+foreach ($p in $procs) {
+    Write-Output ('PID: ' + $p.ProcessId)
+    Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
+    Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
+    Write-Output '---'
+}
 """
 
 
@@ -140,6 +142,44 @@ def classify(lines: list[str]) -> str | None:
         if any(marker in low for marker in NO_UPDATE):
             verdict = "none"
     return verdict
+
+
+def poll_boot_window(
+    *,
+    read_chunk,
+    has_pids,
+    sleep_fn,
+    clock_fn,
+    poll_seconds: float,
+    boot_seconds: float,
+) -> tuple[str | None, bool]:
+    """Poll log chunks across the whole boot window for the updater verdict.
+
+    ``read_chunk()`` returns the next chunk of log lines, ``has_pids()``
+    reports whether any Blitz process is alive. Returns ``(verdict,
+    closed_early)`` where verdict is ``"update"``, ``"none"`` or ``None``.
+
+    Precedence spans the whole window, not one chunk: an update marker in
+    any chunk wins over a ``"none"`` seen in an earlier chunk of the same
+    launch, so a non-final ``"none"`` never ends the window immediately.
+    ``"update"`` returns as soon as it is seen. ``closed_early`` is True
+    when Blitz exited before the deadline (verdict is whatever was seen
+    by then, possibly ``None``).
+    """
+    deadline = clock_fn() + boot_seconds
+    verdict = None
+    while clock_fn() < deadline:
+        lines = read_chunk()
+        if lines:
+            chunk_verdict = classify(lines)
+            if chunk_verdict == "update":
+                return "update", False
+            if chunk_verdict == "none":
+                verdict = "none"
+        if not has_pids():
+            return verdict, True
+        sleep_fn(poll_seconds)
+    return verdict, False
 
 
 def installed_version(asar_path: str | None = None) -> str | None:
@@ -264,17 +304,56 @@ def process_age_seconds(created: str, now: float | None = None) -> float | None:
     return max(0.0, (time.time() if now is None else now) - started)
 
 
-def main_process_info() -> dict | None:
-    """Return {pid, has_pac, age_seconds} for the Blitz main process.
+def summarize_main_processes(infos: list[dict]) -> dict | None:
+    """Collapse every main instance into one decision dict.
+
+    With IFEO a Blitz.exe main and a BlitzReal.exe main can coexist. The
+    summary must not judge by the oldest instance alone: if any instance
+    lacks the PAC, ``has_pac`` is False and the age is that of the youngest
+    PAC-less instance (the updater's fresh relaunch when one exists). With
+    no PAC-less instance, ``has_pac`` is True only when every instance has
+    it; unknown flags stay unknown.
+    """
+    if not infos:
+        return None
+    pacless = [info for info in infos if info.get("has_pac") is False]
+    if pacless:
+        def _age_key(info: dict) -> float:
+            age = info.get("age_seconds")
+            return age if age is not None else float("inf")
+
+        chosen = min(pacless, key=_age_key)
+        return {
+            "pid": chosen.get("pid"),
+            "has_pac": False,
+            "age_seconds": chosen.get("age_seconds"),
+        }
+    if any(info.get("has_pac") is None for info in infos):
+        first = infos[0]
+        return {
+            "pid": first.get("pid"),
+            "has_pac": None,
+            "age_seconds": first.get("age_seconds"),
+        }
+    ages = [info.get("age_seconds") for info in infos if info.get("age_seconds") is not None]
+    return {
+        "pid": infos[0].get("pid"),
+        "has_pac": True,
+        "age_seconds": min(ages) if ages else None,
+    }
+
+
+def main_processes_info() -> list[dict]:
+    """Return one {pid, has_pac, age_seconds} dict per Blitz main process.
 
     One powershell CIM query with a 15 s timeout. Any failure (no process,
-    powershell missing, unparsable output) returns None; this never raises so
-    the session loop can fall back to the safe "defer" decision.
+    powershell missing, unparsable output) returns an empty list; this never
+    raises so the session loop can fall back to the safe "defer" decision.
     """
     try:
-        from diagnose import parse_main_process
+        from diagnose import parse_main_processes
     except Exception:  # noqa: BLE001 - optional sibling module
-        return None
+        return []
 
     exe = shutil.which("powershell") or "powershell"
     try:
@@ -285,20 +364,30 @@ def main_process_info() -> dict | None:
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return []
     if proc.returncode != 0:
-        return None
+        return []
     try:
-        info = parse_main_process(proc.stdout)
+        parsed = parse_main_processes(proc.stdout)
     except Exception:  # noqa: BLE001 - parsing is best effort
-        return None
-    if not info:
-        return None
-    return {
-        "pid": info.get("pid"),
-        "has_pac": info.get("has_pac"),
-        "age_seconds": process_age_seconds(info.get("created", "")),
-    }
+        return []
+    return [
+        {
+            "pid": info.get("pid"),
+            "has_pac": info.get("has_pac"),
+            "age_seconds": process_age_seconds(info.get("created", "")),
+        }
+        for info in parsed
+    ]
+
+
+def main_process_info() -> dict | None:
+    """Return the summarized {pid, has_pac, age_seconds} across all mains.
+
+    See :func:`summarize_main_processes`: any PAC-less instance makes the
+    summary PAC-less, judged by the youngest PAC-less instance's age.
+    """
+    return summarize_main_processes(main_processes_info())
 
 
 def decide_on_version_change(
@@ -333,6 +422,37 @@ def decide_on_version_change(
     return "defer"
 
 
+def decide_on_processes(
+    *,
+    version_changed: bool,
+    processes: list[dict] | None,
+    grace_seconds: float,
+) -> str:
+    """``decide_on_version_change`` over every coexisting main instance.
+
+    Each entry is a ``{has_pac, age_seconds}`` dict. Any PAC-less instance
+    triggers the fix path: restart only when a PAC-less instance is young
+    (the updater just relaunched it); a PAC-less instance that is an
+    established session, or any unknown state, defers. All instances with
+    the PAC means ``"none"``. Restarting an established session is never
+    allowed, whichever instance would be judged.
+    """
+    if not version_changed:
+        return "none"
+    if not processes:
+        return "defer"
+    pacless = [p for p in processes if p.get("has_pac") is False]
+    if pacless:
+        for process in pacless:
+            age = process.get("age_seconds")
+            if age is not None and age < grace_seconds:
+                return "restart"
+        return "defer"
+    if any(p.get("has_pac") is None for p in processes):
+        return "defer"
+    return "none"
+
+
 def session_watch(
     *,
     version_fn,
@@ -365,12 +485,21 @@ def session_watch(
         current = version_fn()
         if current is not None and current != started_version:
             info = info_fn() or {}
-            decision = decide_on_version_change(
-                version_changed=True,
-                has_pac=info.get("has_pac"),
-                process_age_seconds=info.get("age_seconds"),
-                grace_seconds=grace_seconds,
-            )
+            if isinstance(info, list):
+                # Every coexisting main counts: one young PAC-less instance
+                # restarts even when an older PAC'd main is also present.
+                decision = decide_on_processes(
+                    version_changed=True,
+                    processes=info,
+                    grace_seconds=grace_seconds,
+                )
+            else:
+                decision = decide_on_version_change(
+                    version_changed=True,
+                    has_pac=info.get("has_pac"),
+                    process_age_seconds=info.get("age_seconds"),
+                    grace_seconds=grace_seconds,
+                )
             if decision == "restart":
                 log_fn(
                     "session watch: version %s -> %s, young PAC-less process; "
@@ -432,19 +561,26 @@ def main() -> int:
 
     log("watching launch, version %s" % started_version)
 
-    # Phase 1: wait for the updater verdict in the app log.
-    offset = max(0, args.since_bytes)
-    verdict = None
-    deadline = time.time() + args.boot_seconds
-    while time.time() < deadline:
-        lines, offset = read_since(args.log, offset)
-        if lines:
-            verdict = classify(lines)
-            if verdict:
-                break
-        if not blitz_pids():
-            log("Blitz closed before the updater verdict, exiting")
-            return 0
+    # Phase 1: wait for the updater verdict in the app log. Precedence spans
+    # the whole boot window: a "none" chunk does not end phase 1, because a
+    # later chunk of the same launch can still report a found update.
+    offset_state = {"offset": max(0, args.since_bytes)}
+
+    def _read_chunk() -> list[str]:
+        lines, offset_state["offset"] = read_since(args.log, offset_state["offset"])
+        return lines
+
+    verdict, closed_early = poll_boot_window(
+        read_chunk=_read_chunk,
+        has_pids=lambda: bool(blitz_pids()),
+        sleep_fn=time.sleep,
+        clock_fn=time.time,
+        poll_seconds=args.poll,
+        boot_seconds=args.boot_seconds,
+    )
+    if closed_early and verdict is None:
+        log("Blitz closed before the updater verdict, exiting")
+        return 0
         time.sleep(args.poll)
 
     if verdict != "update":
@@ -466,7 +602,7 @@ def main() -> int:
             )
             outcome = session_watch(
                 version_fn=lambda: installed_version(args.asar),
-                info_fn=main_process_info,
+                info_fn=main_processes_info,
                 pids_fn=blitz_pids,
                 sync_fn=sync_pac,
                 clear_cache_fn=clear_cache,

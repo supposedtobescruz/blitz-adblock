@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -98,6 +99,66 @@ class DecideTests(unittest.TestCase):
         )
 
 
+class DecideOnProcessesTests(unittest.TestCase):
+    """Every coexisting main counts, not just the oldest."""
+
+    def _decide(self, processes):
+        return watch_update.decide_on_processes(
+            version_changed=True, processes=processes, grace_seconds=GRACE
+        )
+
+    def test_oldest_pac_youngest_pacless_young_restarts(self):
+        self.assertEqual(
+            self._decide(
+                [
+                    {"pid": 111, "has_pac": True, "age_seconds": 7200},
+                    {"pid": 222, "has_pac": False, "age_seconds": 20},
+                ]
+            ),
+            "restart",
+        )
+
+    def test_pacless_old_session_defers_even_with_pac_instance(self):
+        self.assertEqual(
+            self._decide(
+                [
+                    {"pid": 111, "has_pac": True, "age_seconds": 20},
+                    {"pid": 222, "has_pac": False, "age_seconds": 7200},
+                ]
+            ),
+            "defer",
+        )
+
+    def test_all_pac_is_none(self):
+        self.assertEqual(
+            self._decide(
+                [
+                    {"pid": 111, "has_pac": True, "age_seconds": 7200},
+                    {"pid": 222, "has_pac": True, "age_seconds": 20},
+                ]
+            ),
+            "none",
+        )
+
+    def test_unknown_instance_defers(self):
+        self.assertEqual(
+            self._decide([{"pid": 111, "has_pac": None, "age_seconds": 20}]),
+            "defer",
+        )
+        self.assertEqual(self._decide([]), "defer")
+        self.assertEqual(self._decide(None), "defer")
+
+    def test_unchanged_version_is_none(self):
+        self.assertEqual(
+            watch_update.decide_on_processes(
+                version_changed=False,
+                processes=[{"pid": 111, "has_pac": False, "age_seconds": 1}],
+                grace_seconds=GRACE,
+            ),
+            "none",
+        )
+
+
 class SessionWatchTests(unittest.TestCase):
     def _run(self, versions, pids, info, *, max_polls, started="1.0.0"):
         calls = []
@@ -152,6 +213,24 @@ class SessionWatchTests(unittest.TestCase):
             ["sync", "clear", "stop", "launch"],
         )
         self.assertTrue(any("restarting" in line for line in logs))
+
+    def test_two_mains_oldest_pac_youngest_pacless_young_restarts(self):
+        # Regression: judging only the oldest (PAC'd, old) main would miss
+        # the updater's young PAC-less relaunch entirely.
+        outcome, calls, _, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[111, 222], [111, 222]],
+            info=[
+                {"pid": 111, "has_pac": True, "age_seconds": 7200},
+                {"pid": 222, "has_pac": False, "age_seconds": 20},
+            ],
+            max_polls=3,
+        )
+        self.assertEqual(outcome, "restarted")
+        self.assertEqual(
+            [c for c in calls if c in ("sync", "clear", "stop", "launch")],
+            ["sync", "clear", "stop", "launch"],
+        )
 
     def test_old_pacless_process_defers_and_never_stops_blitz(self):
         outcome, calls, logs, _ = self._run(
@@ -284,6 +363,68 @@ class PacFlagFixtureTests(unittest.TestCase):
         )
 
 
+class SummarizeProcessesTests(unittest.TestCase):
+    def test_any_pacless_wins_with_youngest_pacless_age(self):
+        summary = watch_update.summarize_main_processes(
+            [
+                {"pid": 111, "has_pac": True, "age_seconds": 7200},
+                {"pid": 222, "has_pac": False, "age_seconds": 7200},
+                {"pid": 333, "has_pac": False, "age_seconds": 20},
+            ]
+        )
+        self.assertEqual(summary["pid"], 333)
+        self.assertFalse(summary["has_pac"])
+        self.assertEqual(summary["age_seconds"], 20)
+
+    def test_all_pac_summary_is_pac(self):
+        summary = watch_update.summarize_main_processes(
+            [
+                {"pid": 111, "has_pac": True, "age_seconds": 7200},
+                {"pid": 222, "has_pac": True, "age_seconds": 20},
+            ]
+        )
+        self.assertTrue(summary["has_pac"])
+
+    def test_unknown_flag_stays_unknown(self):
+        summary = watch_update.summarize_main_processes(
+            [{"pid": 111, "has_pac": None, "age_seconds": 20}]
+        )
+        self.assertIsNone(summary["has_pac"])
+
+    def test_empty_is_none(self):
+        self.assertIsNone(watch_update.summarize_main_processes([]))
+
+
+class MainProcessesInfoTests(unittest.TestCase):
+    def _run_info(self, stdout):
+        proc = mock.Mock(returncode=0, stdout=stdout)
+        with mock.patch.object(watch_update, "shutil") as shutil_mock:
+            shutil_mock.which.return_value = "powershell"
+            with mock.patch.object(watch_update.subprocess, "run", return_value=proc):
+                return watch_update.main_processes_info()
+
+    def test_two_mains_both_reported(self):
+        now = time.time()
+        old = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 7200))
+        young = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 20))
+        stdout = (
+            "PID: 111\nCREATED: %s\nPAC: True\n---\n"
+            "PID: 222\nCREATED: %s\nPAC: False\n---\n" % (old, young)
+        )
+        infos = self._run_info(stdout)
+        self.assertEqual([i["pid"] for i in infos], [111, 222])
+        self.assertTrue(infos[0]["has_pac"])
+        self.assertFalse(infos[1]["has_pac"])
+        self.assertLess(infos[1]["age_seconds"], 120)
+
+        summary = watch_update.summarize_main_processes(infos)
+        self.assertFalse(summary["has_pac"])
+        self.assertEqual(summary["pid"], 222)
+
+    def test_none_output_is_empty_list(self):
+        self.assertEqual(self._run_info("NONE"), [])
+
+
 class CimSnippetTests(unittest.TestCase):
     def test_created_stamp_is_invariant_iso(self):
         self.assertIn("InvariantCulture", watch_update.PS_MAIN_PROCESS)
@@ -299,6 +440,10 @@ class CimSnippetTests(unittest.TestCase):
         self.assertIn(
             "Name='Blitz.exe' OR Name='BlitzReal.exe'", watch_update.PS_MAIN_PROCESS
         )
+
+    def test_process_query_lists_all_mains_not_oldest_only(self):
+        self.assertNotIn("Select-Object -First 1", watch_update.PS_MAIN_PROCESS)
+        self.assertIn("foreach ($p in $procs)", watch_update.PS_MAIN_PROCESS)
 
 
 if __name__ == "__main__":

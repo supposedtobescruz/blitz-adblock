@@ -9,7 +9,8 @@ param(
     [string]$Base = $PSScriptRoot,
     [switch]$SkipAutostart,
     [string[]]$ShortcutDirs = @(),
-    [string]$StatePath = ''
+    [string]$StatePath = '',
+    [string]$RunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -27,7 +28,6 @@ if (-not (Test-Path $launcher)) { exit 0 }
 
 $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$launchArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
 
 $repaired = 0
 $failures = 0
@@ -40,23 +40,45 @@ function Repair-Shortcut([string]$Path, [string]$StateFile) {
     try {
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut($Path)
-        if ($shortcut.TargetPath -like '*Blitz.exe' -and $shortcut.Arguments -notlike '*launch_noads.ps1*') {
+        $targetPath = [string]$shortcut.TargetPath
+        $arguments = [string]$shortcut.Arguments
+        if ((Test-BlitzExecutablePath $targetPath) -and
+            -not (Test-WiringLauncherArguments $arguments)) {
             # Records the original first; if this fails the shortcut is left
             # untouched so a later run can still capture the true original.
+            # Original arguments are forwarded to the launcher (-BlitzArgs).
             Save-WiringShortcut -StatePath $StateFile -Path $Path `
-                -TargetPath ([string]$shortcut.TargetPath) `
-                -Arguments ([string]$shortcut.Arguments) `
+                -TargetPath $targetPath `
+                -Arguments $arguments `
                 -WorkingDirectory ([string]$shortcut.WorkingDirectory) `
                 -IconLocation ([string]$shortcut.IconLocation) `
                 -Description ([string]$shortcut.Description)
             $shortcut.TargetPath = $powershell
-            $shortcut.Arguments = $launchArgs
+            $shortcut.Arguments = Get-WiringLauncherArguments -Launcher $launcher `
+                -OriginalArguments $arguments
             $shortcut.WorkingDirectory = Split-Path $blitzExe -Parent
             if (Test-Path $blitzExe) { $shortcut.IconLocation = "$blitzExe,0" }
             $shortcut.Description = 'Blitz with ad domains routed to a dead proxy (Blitz process only)'
             $shortcut.Save()
             Write-Host "repaired: $Path"
             $script:repaired++
+        }
+        elseif (([IO.Path]::GetFileName($targetPath) -ieq 'powershell.exe') -and
+            (Test-WiringLauncherArguments $arguments) -and
+            ($arguments -notmatch '(?i)-BlitzArgs\s')) {
+            # Backfill: shortcuts retargeted before argument forwarding
+            # existed point at the launcher without -BlitzArgs. Recover the
+            # original arguments from the wiring state (first-seen originals)
+            # and forward them now.
+            $entry = Get-WiringShortcutEntry -StatePath $StateFile -Path $Path
+            if ($null -ne $entry -and
+                -not [string]::IsNullOrWhiteSpace([string]$entry.arguments)) {
+                $shortcut.Arguments = Get-WiringLauncherArguments -Launcher $launcher `
+                    -OriginalArguments ([string]$entry.arguments)
+                $shortcut.Save()
+                Write-Host "repaired shortcut arguments: $Path"
+                $script:repaired++
+            }
         }
     }
     catch {
@@ -73,21 +95,40 @@ foreach ($dir in $ShortcutDirs) {
 }
 
 if (-not $SkipAutostart) {
-    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $runKey = $RunKeyPath
     $properties = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
     if ($properties) {
         foreach ($property in $properties.PSObject.Properties) {
             try {
                 if ($property.Name -like 'PS*') { continue }
                 $value = [string]$property.Value
-                if ($value -notlike '*Blitz.exe*') { continue }
-                if ($value -like '*launch_noads.ps1*') { continue }
-                $extra = ''
-                if ($value -match '--autostart') { $extra = ' -BlitzArgs "--autostart"' }
-                Save-WiringRunValue -StatePath $StatePath -Name $property.Name -Value $value
-                Set-ItemProperty -Path $runKey -Name $property.Name -Value ('"' + $powershell + '" ' + $launchArgs + $extra) -ErrorAction Stop
-                Write-Host "repaired Run value: $($property.Name)"
-                $script:repaired++
+                $parts = Get-RunValueBlitzParts $value
+                if ($parts.IsBlitz -and -not (Test-WiringLauncherArguments $value)) {
+                    # Preserve every argument after the exe token verbatim.
+                    Save-WiringRunValue -StatePath $StatePath -Name $property.Name -Value $value
+                    $newValue = '"' + $powershell + '" ' + (Get-WiringLauncherArguments `
+                        -Launcher $launcher -OriginalArguments $parts.Arguments)
+                    Set-ItemProperty -Path $runKey -Name $property.Name -Value $newValue -ErrorAction Stop
+                    Write-Host "repaired Run value: $($property.Name)"
+                    $script:repaired++
+                }
+                elseif ((Test-WiringLauncherArguments $value) -and
+                    ($value -notmatch '(?i)-BlitzArgs\s')) {
+                    # Backfill Run values retargeted before argument
+                    # forwarding existed, from the saved original value.
+                    $entry = Get-WiringRunValueEntry -StatePath $StatePath -Name $property.Name
+                    if ($null -ne $entry) {
+                        $savedParts = Get-RunValueBlitzParts ([string]$entry.value)
+                        if ($savedParts.IsBlitz -and
+                            -not [string]::IsNullOrWhiteSpace($savedParts.Arguments)) {
+                            $newValue = '"' + $powershell + '" ' + (Get-WiringLauncherArguments `
+                                -Launcher $launcher -OriginalArguments $savedParts.Arguments)
+                            Set-ItemProperty -Path $runKey -Name $property.Name -Value $newValue -ErrorAction Stop
+                            Write-Host "repaired Run value arguments: $($property.Name)"
+                            $script:repaired++
+                        }
+                    }
+                }
             }
             catch {
                 $script:failures++

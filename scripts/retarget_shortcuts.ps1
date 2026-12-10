@@ -10,6 +10,12 @@
 # Each shortcut and Run value is handled independently: a failing item is
 # reported and skipped, and the exit code is 1 when any item failed.
 #
+# Original Blitz arguments are forwarded to the launcher (-BlitzArgs) so a
+# retargeted icon behaves like the original one; for Run values every
+# argument after the exe token is preserved verbatim. Target detection is
+# by exact exe leaf filename, so NotBlitz.exe and a Blitz.exe mentioned
+# only in argument text are left untouched.
+#
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\retarget_shortcuts.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\retarget_shortcuts.ps1 -DryRun
@@ -18,7 +24,8 @@ param(
     [switch]$DryRun,
     [switch]$SkipAutostart,
     [string[]]$ShortcutDirs = @(),
-    [string]$StatePath = ''
+    [string]$StatePath = '',
+    [string]$RunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,7 +49,6 @@ if (-not (Test-Path $launcher)) {
 
 $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$launcherArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
 
 $shell = New-Object -ComObject WScript.Shell
 $changed = 0
@@ -55,9 +61,9 @@ foreach ($dir in $ShortcutDirs) {
         try {
             $shortcut = $shell.CreateShortcut($path)
             $target = [string]$shortcut.TargetPath
-            if ($target -notlike '*Blitz.exe') { return }
+            if (-not (Test-BlitzExecutablePath $target)) { return }
             if ($target -eq $powershell) { return }
-            if ($shortcut.Arguments -like '*launch_noads.ps1*') { return }
+            if (Test-WiringLauncherArguments ([string]$shortcut.Arguments)) { return }
 
             if ($DryRun) {
                 Write-Host "would retarget: $path"
@@ -73,7 +79,8 @@ foreach ($dir in $ShortcutDirs) {
                 -Description ([string]$shortcut.Description)
 
             $shortcut.TargetPath = $powershell
-            $shortcut.Arguments = $launcherArgs
+            $shortcut.Arguments = Get-WiringLauncherArguments -Launcher $launcher `
+                -OriginalArguments ([string]$shortcut.Arguments)
             $shortcut.WorkingDirectory = Split-Path $blitzExe -Parent
             if (Test-Path $blitzExe) { $shortcut.IconLocation = "$blitzExe,0" }
             $shortcut.Description = 'Blitz with ad domains routed to a dead proxy (Blitz process only)'
@@ -89,19 +96,20 @@ foreach ($dir in $ShortcutDirs) {
 }
 
 if (-not $SkipAutostart) {
-    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $runKey = $RunKeyPath
     $properties = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
     if ($properties) {
         foreach ($property in $properties.PSObject.Properties) {
             try {
                 if ($property.Name -like 'PS*') { continue }
                 $value = [string]$property.Value
-                if ($value -notlike '*Blitz.exe*') { continue }
-                if ($value -like '*launch_noads.ps1*') { continue }
+                $parts = Get-RunValueBlitzParts $value
+                if (-not $parts.IsBlitz) { continue }
+                if (Test-WiringLauncherArguments $value) { continue }
 
-                $extra = ''
-                if ($value -match '--autostart') { $extra = ' -BlitzArgs "--autostart"' }
-                $newValue = '"' + $powershell + '" ' + $launcherArgs + $extra
+                # Preserve every argument after the exe token verbatim.
+                $newValue = '"' + $powershell + '" ' + (Get-WiringLauncherArguments `
+                    -Launcher $launcher -OriginalArguments $parts.Arguments)
                 if ($DryRun) {
                     Write-Host "would update Run value: $($property.Name) = $newValue"
                     continue
