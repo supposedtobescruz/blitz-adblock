@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 import uuid
+from pathlib import Path
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -418,9 +419,12 @@ class InstallerBuildTests(unittest.TestCase):
                     if "using embedded uninstall.ps1 (extracted to app dir):" in item
                 ][0]
                 embedded_path = line.split(": ", 1)[1].strip()
+                # Clean prints the long (expanded) form of the path while
+                # app_dir may carry the 8.3 short form (RUNNER~1); resolve
+                # both sides before comparing prefixes.
                 self.assertTrue(
-                    os.path.normcase(embedded_path).startswith(
-                        os.path.normcase(app_dir) + os.sep
+                    os.path.normcase(str(Path(embedded_path).resolve())).startswith(
+                        os.path.normcase(str(Path(app_dir).resolve())) + os.sep
                     ),
                     embedded_path,
                 )
