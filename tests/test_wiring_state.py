@@ -70,6 +70,24 @@ def _quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _backfill_probe(lnk, state_path):
+    """Dump repair branch conditions as repair itself sees them (diagnostics
+    for environments where the backfill branch silently does not fire)."""
+    wiring = os.path.join(SCRIPTS, "wiring_state.ps1")
+    script = "\n".join([
+        ". %s" % _quote(wiring),
+        "$s = New-Object -ComObject WScript.Shell",
+        "$l = $s.CreateShortcut(%s)" % _quote(lnk),
+        "Write-Output ('LEAF=' + [IO.Path]::GetFileName([string]$l.TargetPath))",
+        "Write-Output ('LAUNCHERARGS=' + (Test-WiringLauncherArguments ([string]$l.Arguments)))",
+        "$e = Get-WiringShortcutEntry -StatePath %s -Path %s" % (_quote(state_path), _quote(lnk)),
+        "Write-Output ('ENTRY=' + ($null -ne $e))",
+        "if ($null -ne $e) { Write-Output ('ENTRYARGS=' + [string]$e.arguments) }",
+    ])
+    proc = _ps(script)
+    return proc.stdout + proc.stderr
+
+
 def _canonical(path):
     return os.path.normcase(str(Path(path).resolve()))
 
@@ -603,7 +621,8 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             after = _read_shortcut(lnk)
-            diag = "repair output:\n%s\nshortcut: %r" % (result.stdout + result.stderr, after)
+            diag = "repair output:\n%s\nshortcut: %r\nprobe:\n%s" % (
+                result.stdout + result.stderr, after, _backfill_probe(lnk, state_path))
             self.assertIn("-BlitzArgs", after["Arguments"], diag)
             self.assertIn("--autostart", after["Arguments"], diag)
             self.assertIn("--seeded", after["Arguments"], diag)
@@ -653,7 +672,8 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             after = _read_shortcut(lnk)
-            diag = "repair output:\n%s\nshortcut: %r" % (result.stdout + result.stderr, after)
+            diag = "repair output:\n%s\nshortcut: %r\nprobe:\n%s" % (
+                result.stdout + result.stderr, after, _backfill_probe(lnk, state_path))
             self.assertIn("-BlitzArgs", after["Arguments"], diag)
             self.assertIn("--seeded", after["Arguments"], diag)
 
