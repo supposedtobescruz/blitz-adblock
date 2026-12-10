@@ -1,0 +1,20 @@
+﻿# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: supposedtobescruz.BlitzNoAds
+PackageVersion: 0.1.1
+PackageLocale: en-US
+Publisher: supposedtobescruz
+PublisherUrl: https://github.com/supposedtobescruz/blitz-adblock
+PackageName: Blitz NoAds
+PackageUrl: https://github.com/supposedtobescruz/blitz-adblock
+License: MIT
+LicenseUrl: https://github.com/supposedtobescruz/blitz-adblock/blob/main/LICENSE
+Moniker: blitznoads
+ShortDescription: Block the in-app advertising stack of the Blitz.gg desktop client on Windows, scoped to Blitz only.
+Description: Blitz NoAds blocks the Blitz.gg desktop client's in-app advertising stack on Windows. The default PAC approach routes listed ad hosts to a dead loopback port for the Blitz process only, with no system-wide DNS or hosts changes required. It also provides an opt-in local proxy mode and an aggressive hosts fallback.
+Tags:
+  - blitz
+  - adblock
+  - pac
+  - windows
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

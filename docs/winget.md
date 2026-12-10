@@ -9,7 +9,7 @@ needs a fork / PAT decision, which is out of scope for this change. Issue
 
 | Item | State |
 |---|---|
-| Multi-file manifest set for 0.1.0 | Done, in `winget/manifests/` in this repo |
+| Multi-file manifest sets for 0.1.0 and 0.1.1 | Done, in `winget/manifests/` in this repo (0.1.1 hash from the `v0.1.1` release asset digest, validate green) |
 | `winget validate` | Green (exact output below) |
 | Installer SHA256 pinned and re-derived from a download | Matches |
 | MOTW empirical test via `winget download` | **Blocked**: local-manifest downloads need an administrator-enabled winget feature on the test machine (evidence below) |
