@@ -330,7 +330,7 @@ def collect_wiring(build_dir: str) -> list[str]:
         except (OSError, ValueError) as exc:
             lines.append("  state: %s (unreadable: %s)" % (state_path, _short_error(exc)))
     lines.append(
-        "  live check: powershell -ExecutionPolicy Bypass -File "
+        "  live check: powershell -ExecutionPolicy RemoteSigned -File "
         "scripts\\retarget_shortcuts.ps1 -DryRun"
     )
     return lines

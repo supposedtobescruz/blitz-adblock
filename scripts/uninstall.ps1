@@ -68,7 +68,7 @@ if ($RevertHosts) {
         $revertScript = Join-Path $PSScriptRoot 'hosts_revert.ps1'
         $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         try {
-            & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $revertScript
+            & $powershellExe -NoProfile -ExecutionPolicy RemoteSigned -File $revertScript
             if ($LASTEXITCODE -ne 0) {
                 throw "hosts_revert.ps1 exited with code $LASTEXITCODE"
             }

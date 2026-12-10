@@ -27,7 +27,7 @@ $lnk = Join-Path $desktop ($Name + '.lnk')
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($lnk)
 $shortcut.TargetPath = $powershell
-$shortcut.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $launcher + '"'
+$shortcut.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $launcher + '"'
 $shortcut.WorkingDirectory = Split-Path $blitzExe -Parent
 if (Test-Path $blitzExe) {
     $shortcut.IconLocation = "$blitzExe,0"

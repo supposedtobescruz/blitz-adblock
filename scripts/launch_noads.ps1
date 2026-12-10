@@ -459,7 +459,7 @@ else {
 $repair = Join-Path $Base 'repair_shortcuts.ps1'
 if (Test-Path $repair) {
     try {
-        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $repair 2>&1
+        $out = & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $repair 2>&1
         foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
     }
     catch {
@@ -471,7 +471,7 @@ if (Test-Path $repair) {
 $clear = Join-Path $Base 'clear_cache.ps1'
 if (Test-Path $clear) {
     try {
-        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $clear 2>&1
+        $out = & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $clear 2>&1
         foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
     }
     catch {

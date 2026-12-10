@@ -360,7 +360,7 @@ function Get-WiringLauncherArguments {
     # a command line, so they are dropped (with a warning) instead of being
     # forwarded in a corrupted form. Empty/whitespace arguments forward
     # nothing.
-    $base = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $Launcher + '"'
+    $base = '-NoProfile -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + $Launcher + '"'
     if ([string]::IsNullOrWhiteSpace($OriginalArguments)) { return $base }
     if ($OriginalArguments -match '[\r\n]') {
         Write-Warning 'original Blitz arguments contain CR/LF and cannot be forwarded safely; dropping them'

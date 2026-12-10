@@ -254,7 +254,7 @@ def clear_cache() -> None:
         return
     try:
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", script],
             capture_output=True,
             text=True,
             timeout=180,

@@ -224,7 +224,7 @@ def main() -> int:
             kill_blitz()
             try:
                 subprocess.run(
-                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File",
                      os.path.join(os.path.dirname(__file__), "clear_cache.ps1"), "-Force"],
                     capture_output=True, timeout=120)
             except Exception as exc:  # noqa: BLE001
