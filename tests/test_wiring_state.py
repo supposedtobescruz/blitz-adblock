@@ -583,7 +583,6 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
     def test_repair_backfills_args_for_previously_retargeted_shortcut(self):
-        os.environ["BLITZ_NOADS_REPAIR_DEBUG"] = "1"
         with tempfile.TemporaryDirectory() as tmp:
             fake_dir, _fake_exe = _make_fake_blitz(tmp)
             shortcuts_dir = os.path.join(tmp, "shortcuts")
@@ -632,7 +631,6 @@ class RetargetExactMatchAndForwardingTests(unittest.TestCase):
     @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
     @unittest.skipUnless(shutil.which("pwsh"), "pwsh not available")
     def test_repair_backfills_args_for_pwsh_targeted_shortcut(self):
-        os.environ["BLITZ_NOADS_REPAIR_DEBUG"] = "1"
         # CI runners may resolve POWERSHELL to pwsh.exe; a previously
         # retargeted shortcut can legitimately target pwsh.exe instead of
         # powershell.exe and must still be recognized for backfill.

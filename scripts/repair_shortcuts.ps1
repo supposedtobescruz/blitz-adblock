@@ -26,11 +26,6 @@ if ([string]::IsNullOrWhiteSpace($StatePath)) {
 $launcher = Join-Path $Base 'launch_noads.ps1'
 if (-not (Test-Path $launcher)) { exit 0 }
 
-$script:RepairDebug = ($env:BLITZ_NOADS_REPAIR_DEBUG -eq '1')
-if ($script:RepairDebug) {
-    Write-Host "DBG dirs=[$($ShortcutDirs -join '|')] state=$StatePath base=$Base"
-}
-
 $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
@@ -47,10 +42,6 @@ function Repair-Shortcut([string]$Path, [string]$StateFile) {
         $shortcut = $shell.CreateShortcut($Path)
         $targetPath = [string]$shortcut.TargetPath
         $arguments = [string]$shortcut.Arguments
-        if ($script:RepairDebug) {
-            $dbgEntry = Get-WiringShortcutEntry -StatePath $StateFile -Path $Path
-            Write-Host "DBG file=$Path leaf=$([IO.Path]::GetFileName($targetPath)) launcherArgs=$(Test-WiringLauncherArguments $arguments) entryFound=$($null -ne $dbgEntry)"
-        }
         if ((Test-BlitzExecutablePath $targetPath) -and
             -not (Test-WiringLauncherArguments $arguments)) {
             # Records the original first; if this fails the shortcut is left
@@ -98,10 +89,6 @@ function Repair-Shortcut([string]$Path, [string]$StateFile) {
 }
 
 foreach ($dir in $ShortcutDirs) {
-    if ($script:RepairDebug) {
-        $dbgFiles = @(Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue)
-        Write-Host "DBG dir=$dir exists=$(Test-Path $dir) lnkCount=$($dbgFiles.Count)"
-    }
     if (-not (Test-Path $dir)) { continue }
     Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
         Repair-Shortcut -Path $_.FullName -StateFile $StatePath

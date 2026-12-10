@@ -82,13 +82,31 @@ function Load-WiringState {
     }
 }
 
+function Resolve-WiringPathKey {
+    param(
+        [string]$Path
+    )
+    # Canonical comparison key for state lookups: Get-Item resolves 8.3
+    # short names (e.g. RUNNER~1) to the long form that Get-ChildItem
+    # enumeration returns, so a state entry seeded with a short-form
+    # path still matches the enumerated file. Falls back to GetFullPath
+    # for paths that no longer exist.
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    try {
+        return (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName
+    }
+    catch {
+        try { return [IO.Path]::GetFullPath($Path) } catch { return $Path }
+    }
+}
+
 function Test-WiringShortcutSaved {
     param(
         $State,
         [string]$Path
     )
     foreach ($entry in @($State.shortcuts)) {
-        if ($null -ne $entry -and ([string]$entry.path) -eq $Path) {
+        if ($null -ne $entry -and (Resolve-WiringPathKey ([string]$entry.path)) -eq (Resolve-WiringPathKey $Path)) {
             return $true
         }
     }
@@ -360,7 +378,7 @@ function Get-WiringShortcutEntry {
     )
     $state = Load-WiringState -Path $StatePath
     foreach ($entry in @($state.shortcuts)) {
-        if ($null -ne $entry -and ([string]$entry.path) -eq $Path) {
+        if ($null -ne $entry -and (Resolve-WiringPathKey ([string]$entry.path)) -eq (Resolve-WiringPathKey $Path)) {
             return $entry
         }
     }
