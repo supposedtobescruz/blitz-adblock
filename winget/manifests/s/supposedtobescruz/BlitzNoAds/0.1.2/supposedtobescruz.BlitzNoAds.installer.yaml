@@ -1,0 +1,21 @@
+﻿# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: supposedtobescruz.BlitzNoAds
+PackageVersion: 0.1.2
+MinimumOSVersion: 10.0.0.0
+InstallerType: exe
+Scope: user
+UpgradeBehavior: install
+AppsAndFeaturesEntries:
+  - DisplayName: Blitz NoAds
+    Publisher: supposedtobescruz
+    DisplayVersion: 0.1.2
+ManifestType: installer
+ManifestVersion: 1.9.0
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/supposedtobescruz/blitz-adblock/releases/download/v0.1.2/BlitzNoAds-Setup-0.1.2.exe
+    InstallerSha256: 833A99511BE8F67AF799EC405ACEAC4930CFA56F4D292C77473D5B6BDDAF82A5
+    ElevationRequirement: elevationRequired
+    InstallerSwitches:
+      Silent: --silent
+      SilentWithProgress: --silent
