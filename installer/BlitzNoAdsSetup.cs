@@ -35,7 +35,7 @@ namespace BlitzNoAds
         // scripts\build_installer.ps1 fails the build when this drifts from
         // the pyproject.toml version (the generated AssemblyInfo file cannot
         // be used here: this file declares its own assembly attributes).
-        internal const string Version = "0.1.0";
+        internal const string Version = "0.1.1";
 
         [STAThread]
         public static int Main(string[] args)

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Nothing yet.
+
+## [0.1.1] - 2026-12-10
+
+Patch release: installer identity stamping, launcher/watch/wiring fixes
+(all-main-process selection, argument-preserving retarget, boot-window
+verdict), winget manifests, and the post-0.1.0 hardening listed below.
+
+### Added
+
 - Self-elevating `BlitzNoAds-Setup-<version>.exe` installer (embedded payload,
   `scripts/install.ps1`, uninstall entry, tag-driven release workflow), with a
   Fluent GUI (brand rail, option cards, progress/done/error pages), console
@@ -37,6 +47,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Process selection now considers every `Blitz.exe`/`BlitzReal.exe` main
+  process (not just the oldest): if any instance runs without the PAC/proxy
+  flags the launcher restarts all of them, and the kill/wait flow targets all
+  mains. Shortcut/Run detection matches the exe leaf name exactly instead of
+  a substring.
+- Retarget/repair forward the original shortcut arguments to the launcher
+  and preserve all remaining Run-value arguments verbatim (only the exe token
+  is replaced); repair backfills earlier retargets that dropped them.
+- Session watch applies the update verdict across the whole boot window, so
+  an early "not available" chunk followed by a "found version" chunk in the
+  same launch is still detected as an update.
 - Installer security hardening: Clean removes the correct IFEO leaf key;
   Setup extraction is stage-swap (staging directory, backup/rollback,
   preferences preserved) instead of overwriting the running app in place;
