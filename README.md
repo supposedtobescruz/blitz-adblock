@@ -18,7 +18,7 @@
 **Contents:** [Why](#why) · [Features](#features) · [Quick start](#quick-start) ·
 [How it works](#how-it-works) · [Verify and diagnose](#verify-and-diagnose) ·
 [Modes](#modes) · [Caveats](#caveats) · [Docs](#docs) · [Security](#security) ·
-[License](#license)
+[Code signing policy](#code-signing-policy) · [License](#license)
 
 ## Why
 
@@ -226,6 +226,28 @@ in `tests/` (`python -m unittest discover -s tests -v`); CI runs on
 Report vulnerabilities privately via GitHub Security Advisories — see
 [SECURITY.md](SECURITY.md). Never paste `build\verify-netlog.json` or full
 request URLs into a public issue; share `diagnose.py` output instead.
+
+## Code signing policy
+
+Release binaries (`BlitzNoAds-Setup`, `BlitzNoAds-Clean`,
+`BlitzNoAds-Wrapper`) are submitted for code signing before publishing.
+Builds created before the signing setup landed are unsigned; their
+SHA256 hashes are published in `SHA256SUMS.txt` and on VirusTotal for
+verification.
+
+Free code signing provided by [SignPath.io](https://about.signpath.io),
+certificate by [SignPath Foundation](https://signpath.org).
+
+- Maintainer (committer, reviewer and approver): single-maintainer
+  project — [supposedtobescruz](https://github.com/supposedtobescruz)
+  reviews all changes and personally approves every signing request in
+  the SignPath portal before signed binaries are published.
+- Privacy: This program will not transfer any information to other
+  networked systems unless specifically requested by the user or the
+  person installing or operating it. The two user-initiated network
+  operations are the launcher's update check/download from GitHub
+  releases (only after the user confirms the prompt) and the
+  maintainer-only Public Suffix List refresh from publicsuffix.org.
 
 ## License
 
