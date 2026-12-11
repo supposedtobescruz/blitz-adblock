@@ -86,7 +86,10 @@ load and frame-time spikes. This project targets that Blitz traffic only.
    Choose **More info > Run anyway** only if you built it yourself or trust
    the release source. Antivirus detections on release binaries: use the
    false-positive issue template so the exact hash and detection name are
-   tracked.
+   tracked. Current release binaries were submitted to VirusTotal before
+   publishing and can be queried by SHA256 there:
+   [Setup 0.1.2](https://www.virustotal.com/gui/file/833a99511be8f67af799ec405aceac4930cfa56f4d292c77473d5b6bddaf82a5) ·
+   [Clean 0.1.2](https://www.virustotal.com/gui/file/55fd0a52fdfd69df0c62e24d38984e34fdecb656b684e352fe7102a4f82e9d23).
 3. It extracts the bundled app to `%LOCALAPPDATA%\BlitzNoAds\app` (no
    system-wide files), generates the PAC, retargets the existing Blitz
    shortcuts and the autostart `Run` value through `launch_noads.ps1`, and
