@@ -359,9 +359,16 @@ $cleanArguments = @(
     '/nologo',
     '/target:exe',
     '/optimize+',
-    "/out:$cleanExePath",
-    ('/reference:' + (Join-Path $frameworkDir 'System.dll'))
+    "/out:$cleanExePath"
 )
+foreach ($reference in @(
+        'System.dll',
+        'System.Drawing.dll',
+        'System.Windows.Forms.dll')) {
+    $cleanArguments += ('/reference:' + (Join-Path $frameworkDir $reference))
+}
+# Same shield asset as Setup, so the Clean GUI brand rail matches.
+$cleanArguments += ('/resource:' + (Join-Path $repo 'assets\candidates\logo-4-shield-only.png') + ',BlitzLogoPng')
 if (-not $NoManifest) {
     $cleanArguments += "/win32manifest:$cleanManifest"
 }

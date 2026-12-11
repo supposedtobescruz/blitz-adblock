@@ -5,29 +5,52 @@
 //
 // Blitz itself is left installed: only the extra BlitzNoAds app tree, the
 // launcher shortcuts, the IFEO debugger values and the BlitzReal.exe hardlinks
-// are removed. --dry-run prints the plan and changes nothing. --silent skips
-// the confirmation prompt (used by the auto-updater); it never wipes caches.
+// are removed. A normal interactive double-click gets a Fluent 2-styled GUI
+// (owner-drawn WinForms, same visual language as Setup). --no-gui keeps the
+// console flow with its prompts; --dry-run prints the plan and changes
+// nothing. --silent skips every prompt (used by the auto-updater) and never
+// wipes caches unless BLITZ_NOADS_CACHE_WIPE=1.
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Win32;
 using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace BlitzNoAds
 {
+    // Everything Clean touches, resolved once from the environment so both the
+    // console flow and the GUI run the exact same target set.
+    internal sealed class CleanTargets
+    {
+        public string AppDir;
+        public string RootDir;
+        public string ScriptsDir;
+        public string UninstallScript;
+        public string BlitzProgramsDir;
+        public string HardlinkReal;
+        public string HardlinkWer;
+        public string StartMenuDir;
+        public string CacheRoot;
+        public string[] CacheDirs;
+    }
+
     internal static class Clean
     {
-        private const string IfeoParent =
+        internal const string IfeoParent =
             @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
-        private const string IfeoWowParent =
+        internal const string IfeoWowParent =
             @"SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
-        private const string UninstallKeyPath =
+        internal const string UninstallKeyPath =
             @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
-        private const string UninstallKeyName = "BlitzNoAds";
+        internal const string UninstallKeyName = "BlitzNoAds";
 
         private static readonly string[] StartMenuNames = new string[]
         {
@@ -36,10 +59,21 @@ namespace BlitzNoAds
             "BlitzNoAds Diagnose.lnk"
         };
 
+        // Log sink shared by the background helpers (ReportOk/Warn/Fail). The
+        // console flow leaves the default; the GUI swaps in a delegate that
+        // marshals each line to the log textbox.
+        internal static Action<string> LogSink = delegate(string line) { Console.WriteLine(line); };
+
+        // Optional per-phase progress sink for the GUI progress bar. The console
+        // flow leaves it null.
+        internal static Action<int, string> ProgressSink;
+
+        [STAThread]
         public static int Main(string[] args)
         {
             bool dryRun = false;
             bool silent = false;
+            bool noGui = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (string.Equals(args[i], "--dry-run", StringComparison.OrdinalIgnoreCase))
@@ -50,20 +84,52 @@ namespace BlitzNoAds
                 {
                     silent = true;
                 }
+                else if (string.Equals(args[i], "--no-gui", StringComparison.OrdinalIgnoreCase))
+                {
+                    noGui = true;
+                }
             }
+
+            // Test hook: forces the console path so CI runs stay deterministic
+            // (no window can appear on an interactive build agent). Production
+            // runs never set BLITZ_NOADS_TEST_FORCE_CONSOLE.
+            bool forceConsole = string.Equals(
+                (Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_FORCE_CONSOLE") ?? "").Trim(),
+                "1",
+                StringComparison.Ordinal);
+            bool gui = !dryRun && !silent && !noGui && !forceConsole && Environment.UserInteractive;
 
             try
             {
+                if (gui)
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    using (CleanForm form = new CleanForm())
+                    {
+                        Application.Run(form);
+                        return form.ExitCode;
+                    }
+                }
                 return Run(dryRun, silent);
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine("error: " + ex);
+                if (!gui)
+                {
+                    Console.Error.WriteLine("error: " + ex);
+                    return 1;
+                }
+                MessageBox.Show(
+                    "Cleanup failed.\n\n" + ex.Message,
+                    "Blitz NoAds Clean",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
                 return 1;
             }
         }
 
-        private static int Run(bool dryRun, bool silent)
+        internal static CleanTargets ComputeTargets()
         {
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -84,40 +150,38 @@ namespace BlitzNoAds
                 }
             }
             string scriptsDir = Path.Combine(appDir, "scripts");
-            string uninstallScript = Path.Combine(scriptsDir, "uninstall.ps1");
             string blitzProgramsDir = GetBlitzInstallDir(localAppData);
-            string hardlinkReal = Path.Combine(blitzProgramsDir, "BlitzReal.exe");
-            string hardlinkWer = Path.Combine(blitzProgramsDir, "BlitzReal_wer.dll");
-            string startMenuDir = GetStartMenuDir(programs);
-            string cacheRoot = Path.Combine(appData, "Blitz");
-            string[] cacheDirs = new string[]
+            string cacheRoot = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_CACHE_ROOT");
+            if (string.IsNullOrWhiteSpace(cacheRoot))
+            {
+                cacheRoot = Path.Combine(appData, "Blitz");
+            }
+
+            CleanTargets targets = new CleanTargets();
+            targets.AppDir = appDir;
+            targets.RootDir = rootDir;
+            targets.ScriptsDir = scriptsDir;
+            targets.UninstallScript = Path.Combine(scriptsDir, "uninstall.ps1");
+            targets.BlitzProgramsDir = blitzProgramsDir;
+            targets.HardlinkReal = Path.Combine(blitzProgramsDir, "BlitzReal.exe");
+            targets.HardlinkWer = Path.Combine(blitzProgramsDir, "BlitzReal_wer.dll");
+            targets.StartMenuDir = GetStartMenuDir(programs);
+            targets.CacheRoot = cacheRoot;
+            targets.CacheDirs = new string[]
             {
                 Path.Combine(cacheRoot, "Cache"),
                 Path.Combine(cacheRoot, "Code Cache"),
                 Path.Combine(cacheRoot, "Service Worker")
             };
+            return targets;
+        }
+
+        private static int Run(bool dryRun, bool silent)
+        {
+            CleanTargets targets = ComputeTargets();
 
             Console.WriteLine("Blitz NoAds Clean" + (dryRun ? " (dry run)" : ""));
-            Console.WriteLine("app dir: " + appDir);
-            Console.WriteLine("uninstall script: " + uninstallScript);
-            Console.WriteLine("IFEO key: HKLM\\" + IfeoParent + "\\Blitz.exe");
-            Console.WriteLine("  delete Debugger value only when it contains BlitzNoAds");
-            Console.WriteLine("IFEO key (Wow6432Node): HKLM\\" + IfeoWowParent + "\\Blitz.exe");
-            Console.WriteLine("hardlink: " + hardlinkReal);
-            Console.WriteLine("hardlink: " + hardlinkWer);
-            Console.WriteLine("registry key: HKCU\\" + UninstallKeyPath + "\\" + UninstallKeyName);
-            Console.WriteLine("Start Menu folder: " + startMenuDir);
-            Console.WriteLine("app dir tree: " + rootDir);
-            for (int i = 0; i < cacheDirs.Length; i++)
-            {
-                Console.WriteLine("cache dir: " + cacheDirs[i]);
-            }
-            string wipeEnv = Environment.GetEnvironmentVariable("BLITZ_NOADS_CACHE_WIPE");
-            if (!string.IsNullOrEmpty(wipeEnv))
-            {
-                Console.WriteLine("BLITZ_NOADS_CACHE_WIPE=" +
-                    (wipeEnv.Trim() == "1" ? "1" : "0"));
-            }
+            PrintTargets(targets);
 
             if (dryRun)
             {
@@ -157,102 +221,7 @@ namespace BlitzNoAds
                 }
             }
 
-            List<string> failures = new List<string>();
-
-            // (1) Prefer the hash-known embedded uninstall copy. The installed
-            // scripts are user-writable, so they are only executed when all
-            // three files still match the embedded bytes. Otherwise the
-            // embedded copies are written into the app scripts directory (never
-            // %TEMP%) and run from there. Clean has no hosts-revert prompt, so
-            // -RevertHosts is never passed here.
-            string testArgs = BuildTestUninstallArgs();
-            try
-            {
-                bool embeddedAvailable = HasEmbeddedUninstallResources();
-                if (embeddedAvailable && File.Exists(uninstallScript) &&
-                    InstalledScriptsMatchEmbedded(scriptsDir))
-                {
-                    ReportOk("using installed uninstall.ps1 (hash verified): " + uninstallScript);
-                    int code = RunUninstall(uninstallScript, scriptsDir, testArgs);
-                    if (code == 0)
-                    {
-                        ReportOk("uninstall.ps1 finished");
-                    }
-                    else
-                    {
-                        ReportWarn("uninstall.ps1 exited with code " + code + "; continuing");
-                    }
-                }
-                else if (!embeddedAvailable)
-                {
-                    ReportWarn("embedded uninstall scripts not available; refusing to run the installed unverified copy");
-                }
-                else
-                {
-                    if (File.Exists(uninstallScript))
-                    {
-                        ReportWarn("installed uninstall scripts failed the embedded hash check; using embedded copies");
-                    }
-                    Directory.CreateDirectory(scriptsDir);
-                    WriteEmbeddedResource("UninstallPs1", Path.Combine(scriptsDir, "uninstall.ps1"));
-                    WriteEmbeddedResource("WiringStatePs1", Path.Combine(scriptsDir, "wiring_state.ps1"));
-                    WriteEmbeddedResource("HostsRevertPs1", Path.Combine(scriptsDir, "hosts_revert.ps1"));
-                    string embeddedScript = Path.Combine(scriptsDir, "uninstall.ps1");
-                    string statePath = Path.Combine(Path.Combine(appDir, "build"), "wiring-state.json");
-                    ReportOk("using embedded uninstall.ps1 (extracted to app dir): " + embeddedScript);
-                    string extraArgs = "-Base \"" + scriptsDir + "\" -StatePath \"" + statePath + "\"" + testArgs;
-                    int code = RunUninstall(embeddedScript, scriptsDir, extraArgs);
-                    if (code == 0)
-                    {
-                        ReportOk("embedded uninstall.ps1 finished");
-                    }
-                    else
-                    {
-                        ReportWarn("embedded uninstall.ps1 exited with code " + code + "; continuing");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                ReportFail("uninstall.ps1: " + ex.Message);
-                failures.Add("uninstall.ps1: " + ex.Message);
-            }
-
-            // (2) Remove only IFEO Debugger values that point at BlitzNoAds.
-            if (SkipIfeoCleanup())
-            {
-                ReportOk("IFEO cleanup skipped by test override");
-            }
-            else
-            {
-                CleanIfeo(IfeoParent + "\\Blitz.exe", failures);
-                CleanIfeo(IfeoWowParent + "\\Blitz.exe", failures);
-            }
-
-            // (3) Remove the extra hardlinks; the real Blitz.exe is untouched.
-            DeleteHardlinks(hardlinkReal, hardlinkWer, failures);
-
-            // (4) Remove the HKCU uninstall registration.
-            RemoveUninstallKey(failures);
-
-            // (5) Remove the Start Menu folder leftovers.
-            RemoveStartMenu(startMenuDir, failures);
-
-            // (6) Remove the extracted app tree with one lock retry.
-            DeleteTreeWithRetry(rootDir, "app dir tree", failures);
-
-            // (7) Optional cache wipe; only the three Blitz cache directories.
-            if (wipeCache)
-            {
-                for (int i = 0; i < cacheDirs.Length; i++)
-                {
-                    DeleteTreeWithRetry(cacheDirs[i], "cache dir", failures);
-                }
-            }
-            else
-            {
-                ReportOk("cache wipe not requested");
-            }
+            List<string> failures = ExecuteCleanup(targets, wipeCache);
 
             Console.WriteLine();
             if (failures.Count == 0)
@@ -270,19 +239,165 @@ namespace BlitzNoAds
             return 1;
         }
 
+        private static void PrintTargets(CleanTargets targets)
+        {
+            Console.WriteLine("app dir: " + targets.AppDir);
+            Console.WriteLine("uninstall script: " + targets.UninstallScript);
+            Console.WriteLine("IFEO key: HKLM\\" + IfeoParent + "\\Blitz.exe");
+            Console.WriteLine("  delete Debugger value only when it contains BlitzNoAds");
+            Console.WriteLine("IFEO key (Wow6432Node): HKLM\\" + IfeoWowParent + "\\Blitz.exe");
+            Console.WriteLine("hardlink: " + targets.HardlinkReal);
+            Console.WriteLine("hardlink: " + targets.HardlinkWer);
+            Console.WriteLine("registry key: HKCU\\" + UninstallKeyPath + "\\" + UninstallKeyName);
+            Console.WriteLine("Start Menu folder: " + targets.StartMenuDir);
+            Console.WriteLine("app dir tree: " + targets.RootDir);
+            for (int i = 0; i < targets.CacheDirs.Length; i++)
+            {
+                Console.WriteLine("cache dir: " + targets.CacheDirs[i]);
+            }
+            string wipeEnv = Environment.GetEnvironmentVariable("BLITZ_NOADS_CACHE_WIPE");
+            if (!string.IsNullOrEmpty(wipeEnv))
+            {
+                Console.WriteLine("BLITZ_NOADS_CACHE_WIPE=" +
+                    (wipeEnv.Trim() == "1" ? "1" : "0"));
+            }
+        }
+
+        // Removes everything in the target set. Shared verbatim by the console
+        // flow and the GUI: same hash verification, same overrides, same
+        // messages. Returns the accumulated failure list (empty on success).
+        internal static List<string> ExecuteCleanup(CleanTargets targets, bool wipeCache)
+        {
+            List<string> failures = new List<string>();
+
+            // (1) Prefer the hash-known embedded uninstall copy. The installed
+            // scripts are user-writable, so they are only executed when all
+            // three files still match the embedded bytes. Otherwise the
+            // embedded copies are written into the app scripts directory (never
+            // %TEMP%) and run from there. Clean has no hosts-revert prompt, so
+            // -RevertHosts is never passed here.
+            ReportPhase(1, "Running the uninstall script...");
+            string testArgs = BuildTestUninstallArgs();
+            try
+            {
+                bool embeddedAvailable = HasEmbeddedUninstallResources();
+                if (embeddedAvailable && File.Exists(targets.UninstallScript) &&
+                    InstalledScriptsMatchEmbedded(targets.ScriptsDir))
+                {
+                    ReportOk("using installed uninstall.ps1 (hash verified): " + targets.UninstallScript);
+                    int code = RunUninstall(targets.UninstallScript, targets.ScriptsDir, testArgs);
+                    if (code == 0)
+                    {
+                        ReportOk("uninstall.ps1 finished");
+                    }
+                    else
+                    {
+                        ReportWarn("uninstall.ps1 exited with code " + code + "; continuing");
+                    }
+                }
+                else if (!embeddedAvailable)
+                {
+                    ReportWarn("embedded uninstall scripts not available; refusing to run the installed unverified copy");
+                }
+                else
+                {
+                    if (File.Exists(targets.UninstallScript))
+                    {
+                        ReportWarn("installed uninstall scripts failed the embedded hash check; using embedded copies");
+                    }
+                    Directory.CreateDirectory(targets.ScriptsDir);
+                    WriteEmbeddedResource("UninstallPs1", Path.Combine(targets.ScriptsDir, "uninstall.ps1"));
+                    WriteEmbeddedResource("WiringStatePs1", Path.Combine(targets.ScriptsDir, "wiring_state.ps1"));
+                    WriteEmbeddedResource("HostsRevertPs1", Path.Combine(targets.ScriptsDir, "hosts_revert.ps1"));
+                    string embeddedScript = Path.Combine(targets.ScriptsDir, "uninstall.ps1");
+                    string statePath = Path.Combine(Path.Combine(targets.AppDir, "build"), "wiring-state.json");
+                    ReportOk("using embedded uninstall.ps1 (extracted to app dir): " + embeddedScript);
+                    string extraArgs = "-Base \"" + targets.ScriptsDir + "\" -StatePath \"" + statePath + "\"" + testArgs;
+                    int code = RunUninstall(embeddedScript, targets.ScriptsDir, extraArgs);
+                    if (code == 0)
+                    {
+                        ReportOk("embedded uninstall.ps1 finished");
+                    }
+                    else
+                    {
+                        ReportWarn("embedded uninstall.ps1 exited with code " + code + "; continuing");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportFail("uninstall.ps1: " + ex.Message);
+                failures.Add("uninstall.ps1: " + ex.Message);
+            }
+
+            // (2) Remove only IFEO Debugger values that point at BlitzNoAds.
+            ReportPhase(2, "Cleaning IFEO entries...");
+            if (SkipIfeoCleanup())
+            {
+                ReportOk("IFEO cleanup skipped by test override");
+            }
+            else
+            {
+                CleanIfeo(IfeoParent + "\\Blitz.exe", failures);
+                CleanIfeo(IfeoWowParent + "\\Blitz.exe", failures);
+            }
+
+            // (3) Remove the extra hardlinks; the real Blitz.exe is untouched.
+            ReportPhase(3, "Removing hardlinks...");
+            DeleteHardlinks(targets.HardlinkReal, targets.HardlinkWer, failures);
+
+            // (4) Remove the HKCU uninstall registration.
+            ReportPhase(4, "Removing uninstall registration...");
+            RemoveUninstallKey(failures);
+
+            // (5) Remove the Start Menu folder leftovers.
+            ReportPhase(5, "Removing Start Menu shortcuts...");
+            RemoveStartMenu(targets.StartMenuDir, failures);
+
+            // (6) Remove the extracted app tree with one lock retry.
+            ReportPhase(6, "Removing the app tree...");
+            DeleteTreeWithRetry(targets.RootDir, "app dir tree", failures);
+
+            // (7) Optional cache wipe; only the three Blitz cache directories.
+            if (wipeCache)
+            {
+                ReportPhase(7, "Wiping Blitz cache...");
+                for (int i = 0; i < targets.CacheDirs.Length; i++)
+                {
+                    DeleteTreeWithRetry(targets.CacheDirs[i], "cache dir", failures);
+                }
+            }
+            else
+            {
+                ReportPhase(7, "Finishing...");
+                ReportOk("cache wipe not requested");
+            }
+
+            return failures;
+        }
+
+        private static void ReportPhase(int phase, string label)
+        {
+            Action<int, string> sink = ProgressSink;
+            if (sink != null)
+            {
+                sink(phase * 100 / 7, label);
+            }
+        }
+
         private static void ReportOk(string message)
         {
-            Console.WriteLine("[ok] " + message);
+            LogSink("[ok] " + message);
         }
 
         private static void ReportWarn(string message)
         {
-            Console.WriteLine("[warn] " + message);
+            LogSink("[warn] " + message);
         }
 
         private static void ReportFail(string message)
         {
-            Console.WriteLine("[fail] " + message);
+            LogSink("[fail] " + message);
         }
 
         private static bool HasEmbeddedUninstallResources()
@@ -724,6 +839,798 @@ namespace BlitzNoAds
                 ReportFail(label + " leftover " + path + ": " + ex.Message);
                 failures.Add(label + " leftover " + path + ": " + ex.Message);
             }
+        }
+    }
+
+    // ---------- Fluent 2 design tokens (same visual language as Setup) ----------
+
+    internal sealed class FluentPalette
+    {
+        public Color AppBg;
+        public Color Surface;
+        public Color Text;
+        public Color TextSecondary;
+        public Color Accent;
+        public Color AccentHover;
+        public Color AccentPressed;
+        public Color AccentText;
+        public Color Border;
+        public Color Track;
+        public Color Danger;
+        public Color Success;
+        public Color SuccessBg;
+        public Color DangerBg;
+
+        public static FluentPalette Light()
+        {
+            return new FluentPalette
+            {
+                AppBg = Color.FromArgb(243, 243, 243),
+                Surface = Color.FromArgb(255, 255, 255),
+                Text = Color.FromArgb(36, 36, 36),
+                TextSecondary = Color.FromArgb(97, 97, 97),
+                Accent = Color.FromArgb(15, 108, 189),
+                AccentHover = Color.FromArgb(17, 94, 163),
+                AccentPressed = Color.FromArgb(15, 84, 140),
+                AccentText = Color.White,
+                Border = Color.FromArgb(209, 209, 209),
+                Track = Color.FromArgb(237, 235, 233),
+                Danger = Color.FromArgb(197, 15, 31),
+                Success = Color.FromArgb(16, 124, 16),
+                SuccessBg = Color.FromArgb(223, 246, 221),
+                DangerBg = Color.FromArgb(253, 231, 233)
+            };
+        }
+
+        public static FluentPalette Dark()
+        {
+            return new FluentPalette
+            {
+                AppBg = Color.FromArgb(32, 32, 32),
+                Surface = Color.FromArgb(44, 44, 44),
+                Text = Color.FromArgb(255, 255, 255),
+                TextSecondary = Color.FromArgb(212, 212, 212),
+                Accent = Color.FromArgb(76, 194, 255),
+                AccentHover = Color.FromArgb(102, 204, 255),
+                AccentPressed = Color.FromArgb(51, 172, 230),
+                AccentText = Color.FromArgb(0, 44, 77),
+                Border = Color.FromArgb(82, 82, 82),
+                Track = Color.FromArgb(62, 62, 62),
+                Danger = Color.FromArgb(255, 99, 99),
+                Success = Color.FromArgb(95, 212, 95),
+                SuccessBg = Color.FromArgb(30, 58, 30),
+                DangerBg = Color.FromArgb(58, 30, 32)
+            };
+        }
+
+        public static bool SystemPrefersDark()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("AppsUseLightTheme");
+                        if (v != null && Convert.ToInt32(v) == 0) { return true; }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+    }
+
+    internal static class FluentGeometry
+    {
+        internal static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = radius * 2;
+            if (d <= 0) { path.AddRectangle(r); return path; }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    internal sealed class FluentButton : Button
+    {
+        public FluentPalette Palette;
+        public bool Primary;
+        private bool _hover;
+        private bool _down;
+
+        public FluentButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            FlatAppearance.MouseOverBackColor = BackColor;
+            FlatAppearance.MouseDownBackColor = BackColor;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            Font = new Font("Segoe UI", 10.5f);
+            Height = 38;
+            Width = 132;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color fill;
+            Color border;
+            if (!Enabled)
+            {
+                fill = Palette.Track;
+                border = Palette.Border;
+            }
+            else if (Primary)
+            {
+                fill = _down ? Palette.AccentPressed : (_hover ? Palette.AccentHover : Palette.Accent);
+                border = fill;
+            }
+            else
+            {
+                fill = _down ? Palette.Track : (_hover ? Palette.AppBg : Palette.Surface);
+                border = Palette.Border;
+            }
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = FluentGeometry.RoundedRect(rect, 4))
+            using (SolidBrush brush = new SolidBrush(fill))
+            using (Pen pen = new Pen(border))
+            {
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
+            }
+            if (Focused && Enabled)
+            {
+                using (GraphicsPath path = FluentGeometry.RoundedRect(new Rectangle(2, 2, Width - 5, Height - 5), 4))
+                using (Pen pen = new Pen(Palette.Accent, 1.6f))
+                {
+                    g.DrawPath(pen, path);
+                }
+            }
+            Color textColor = !Enabled ? Palette.TextSecondary : (Primary ? Palette.AccentText : Palette.Text);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), textColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    internal sealed class FluentCheckBox : CheckBox
+    {
+        public FluentPalette Palette;
+        private bool _hover;
+
+        public FluentCheckBox()
+        {
+            Appearance = Appearance.Normal;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Font = new Font("Segoe UI", 10.5f);
+            Height = 28;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush bgBrush = new SolidBrush(Palette.Surface)) { g.FillRectangle(bgBrush, ClientRectangle); }
+            if (Focused)
+            {
+                using (GraphicsPath path = FluentGeometry.RoundedRect(new Rectangle(0, 1, Width - 1, Height - 3), 6))
+                using (Pen pen = new Pen(Palette.Accent, 1.4f))
+                {
+                    g.DrawPath(pen, path);
+                }
+            }
+            Rectangle box = new Rectangle(2, 5, 20, 20);
+            using (GraphicsPath path = FluentGeometry.RoundedRect(box, 5))
+            using (SolidBrush fill = new SolidBrush(Checked ? Palette.Accent : Palette.Surface))
+            using (Pen pen = new Pen(Checked ? Palette.Accent : (_hover ? Palette.Text : Palette.TextSecondary)))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+            if (Checked)
+            {
+                using (Pen pen = new Pen(Palette.AccentText, 2.4f))
+                {
+                    PointF[] check = new PointF[]
+                    {
+                        new PointF(box.X + 4.5f, box.Y + 10.5f),
+                        new PointF(box.X + 9, box.Y + 15),
+                        new PointF(box.X + 16, box.Y + 5.5f)
+                    };
+                    g.DrawLines(pen, check);
+                }
+            }
+            using (SolidBrush brush = new SolidBrush(Enabled ? Palette.Text : Palette.TextSecondary))
+            {
+                StringFormat format = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+                g.DrawString(Text, Font, brush, new RectangleF(32, 0, Width - 32, Height), format);
+            }
+        }
+    }
+
+    internal sealed class FluentProgressBar : ProgressBar
+    {
+        public FluentPalette Palette;
+        public bool MarqueeMode;
+        private int _offset;
+
+        public FluentProgressBar()
+        {
+            Height = 8;
+            Minimum = 0;
+            Maximum = 100;
+            Value = 0;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        public void AdvanceMarquee()
+        {
+            _offset = (_offset + 5) % Math.Max(Width, 1);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = FluentGeometry.RoundedRect(track, (Height - 1) / 2))
+            using (SolidBrush brush = new SolidBrush(Palette.Track))
+            {
+                g.FillPath(brush, path);
+            }
+            int fillWidth;
+            int fillX = 0;
+            if (MarqueeMode)
+            {
+                fillWidth = Math.Max(28, Width / 4);
+                fillX = _offset % (Width + fillWidth) - fillWidth / 2;
+                if (fillX < 0) { fillX = 0; }
+                if (fillX + fillWidth > Width) { fillWidth = Width - fillX; }
+            }
+            else
+            {
+                fillWidth = (int)((double)(Width - 1) * (Value - Minimum) / Math.Max(1, (Maximum - Minimum)));
+            }
+            if (fillWidth > 2)
+            {
+                Rectangle fillRect = new Rectangle(fillX, 0, fillWidth, Height - 1);
+                using (GraphicsPath path = FluentGeometry.RoundedRect(fillRect, (Height - 1) / 2))
+                using (SolidBrush brush = new SolidBrush(Palette.Accent))
+                {
+                    g.FillPath(brush, path);
+                }
+            }
+        }
+    }
+
+    internal sealed class GradientPanel : Panel
+    {
+        public Color TopColor = Color.FromArgb(11, 16, 38);
+        public Color BottomColor = Color.FromArgb(42, 16, 82);
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using (LinearGradientBrush brush = new LinearGradientBrush(ClientRectangle, TopColor, BottomColor, LinearGradientMode.Vertical))
+            {
+                e.Graphics.FillRectangle(brush, ClientRectangle);
+            }
+        }
+    }
+
+    internal sealed class CardPanel : Panel
+    {
+        public FluentPalette Palette;
+
+        public CardPanel()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            // One quiet elevation shadow: cards are the decision surface.
+            Rectangle shadowRect = new Rectangle(0, 2, Width - 1, Height - 3);
+            using (GraphicsPath path = FluentGeometry.RoundedRect(shadowRect, 8))
+            using (SolidBrush brush = new SolidBrush(Color.FromArgb(22, 0, 0, 0)))
+            {
+                g.FillPath(brush, path);
+            }
+            Rectangle cardRect = new Rectangle(0, 0, Width - 1, Height - 3);
+            using (GraphicsPath path = FluentGeometry.RoundedRect(cardRect, 8))
+            using (SolidBrush brush = new SolidBrush(Palette.Surface))
+            using (Pen pen = new Pen(Palette.Border))
+            {
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
+            }
+        }
+    }
+
+    internal sealed class StatusCircle : Panel
+    {
+        public bool IsError;
+        public FluentPalette Palette;
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle r = new Rectangle(2, 2, Width - 4, Height - 4);
+            Color bg = IsError ? Palette.DangerBg : Palette.SuccessBg;
+            Color fg = IsError ? Palette.Danger : Palette.Success;
+            using (SolidBrush brush = new SolidBrush(bg))
+            using (Pen pen = new Pen(fg, 2f))
+            {
+                g.FillEllipse(brush, r);
+                g.DrawEllipse(pen, r);
+            }
+            using (Pen pen = new Pen(fg, 5f))
+            {
+                if (IsError)
+                {
+                    g.DrawLine(pen, Width * 0.36f, Height * 0.36f, Width * 0.64f, Height * 0.64f);
+                    g.DrawLine(pen, Width * 0.64f, Height * 0.36f, Width * 0.36f, Height * 0.64f);
+                }
+                else
+                {
+                    PointF[] check = new PointF[]
+                    {
+                        new PointF(Width * 0.30f, Height * 0.53f),
+                        new PointF(Width * 0.44f, Height * 0.67f),
+                        new PointF(Width * 0.71f, Height * 0.36f)
+                    };
+                    g.DrawLines(pen, check);
+                }
+            }
+        }
+    }
+
+    internal sealed class CleanForm : Form
+    {
+        private readonly FluentPalette _pal;
+        private readonly CleanTargets _targets;
+        private readonly BackgroundWorker _worker;
+        private Panel _optionsPanel;
+        private Panel _progressPanel;
+        private Panel _donePanel;
+        private Label _statusLabel;
+        private Label _doneHeading;
+        private Label _doneBody;
+        private StatusCircle _doneCircle;
+        private TextBox _logBox;
+        private FluentProgressBar _bar;
+        private FluentButton _btnRemove;
+        private FluentButton _btnCancel;
+        private FluentButton _btnClose;
+        private FluentCheckBox _chkCache;
+        private System.Windows.Forms.Timer _marqueeTimer;
+        private System.Windows.Forms.Timer _fadeTimer;
+        private bool _completed;
+
+        public int ExitCode { get; private set; }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Closing the window before the result page (X button, Alt+F4,
+            // Cancel, Esc) means the user cancelled: report it as a failure
+            // exit unless the run already finished and set its own code.
+            if (!_completed && ExitCode == 0)
+            {
+                ExitCode = 1;
+            }
+            base.OnFormClosing(e);
+        }
+
+        public CleanForm()
+        {
+            _pal = FluentPalette.SystemPrefersDark() ? FluentPalette.Dark() : FluentPalette.Light();
+            _targets = Clean.ComputeTargets();
+
+            Text = "Blitz NoAds Clean";
+            ClientSize = new Size(920, 600);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = _pal.AppBg;
+            Font = new Font("Segoe UI", 10f);
+            KeyPreview = true;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { }
+
+            BuildBrandRail();
+            Panel rightHost = new Panel
+            {
+                Location = new Point(300, 0),
+                Size = new Size(620, 600),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = _pal.AppBg
+            };
+            Controls.Add(rightHost);
+            BuildOptionsPanel(rightHost);
+            BuildProgressPanel(rightHost);
+            BuildDonePanel(rightHost);
+            ShowPage(_optionsPanel, false);
+
+            _worker = new BackgroundWorker();
+            _worker.WorkerReportsProgress = true;
+            _worker.DoWork += WorkerDoWork;
+            _worker.ProgressChanged += WorkerProgressChanged;
+            _worker.RunWorkerCompleted += WorkerCompleted;
+
+            _marqueeTimer = new System.Windows.Forms.Timer { Interval = 30 };
+            _marqueeTimer.Tick += delegate { if (_bar != null && _bar.MarqueeMode) { _bar.AdvanceMarquee(); } };
+
+            _fadeTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            _fadeTimer.Tick += delegate
+            {
+                if (Opacity < 1.0)
+                {
+                    Opacity = Math.Min(1.0, Opacity + 0.09);
+                }
+                else
+                {
+                    _fadeTimer.Stop();
+                }
+            };
+
+            _btnRemove.Click += delegate { StartCleanup(); };
+            _btnCancel.Click += delegate { ExitCode = 1; Close(); };
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape && _optionsPanel.Visible)
+            {
+                ExitCode = 1;
+                Close();
+            }
+            base.OnKeyDown(e);
+        }
+
+        private void BuildBrandRail()
+        {
+            GradientPanel rail = new GradientPanel { Dock = DockStyle.Left, Width = 300 };
+            PictureBox logo = new PictureBox
+            {
+                Location = new Point(80, 64),
+                Size = new Size(140, 140),
+                SizeMode = PictureBoxSizeMode.Zoom
+            };
+            try
+            {
+                Stream logoStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("BlitzLogoPng");
+                if (logoStream != null) { using (logoStream) { logo.Image = new Bitmap(logoStream); } }
+            }
+            catch { }
+            rail.Controls.Add(logo);
+
+            Label brand = MakeLabel("Blitz NoAds", 19f, true, Color.White);
+            brand.Location = new Point(20, 224);
+            brand.Size = new Size(260, 34);
+            brand.TextAlign = ContentAlignment.MiddleCenter;
+            rail.Controls.Add(brand);
+
+            Label tagline = MakeLabel(
+                "Remove the ad-blocking add-on.\r\nBlitz itself stays installed.",
+                10.5f, false, Color.FromArgb(185, 192, 232));
+            tagline.Location = new Point(20, 262);
+            tagline.Size = new Size(260, 48);
+            tagline.TextAlign = ContentAlignment.TopCenter;
+            rail.Controls.Add(tagline);
+
+            Label footer = MakeLabel("Cleanup tool", 9f, false, Color.FromArgb(140, 150, 190));
+            footer.Location = new Point(20, 552);
+            footer.Size = new Size(260, 24);
+            footer.TextAlign = ContentAlignment.MiddleCenter;
+            rail.Controls.Add(footer);
+
+            Controls.Add(rail);
+        }
+
+        private Label MakeLabel(string text, float size, bool bold, Color color)
+        {
+            return new Label
+            {
+                BackColor = Color.Transparent,
+                Text = text,
+                Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
+                ForeColor = color,
+                AutoSize = true
+            };
+        }
+
+        private void BuildOptionsPanel(Panel host)
+        {
+            _optionsPanel = new Panel { Dock = DockStyle.Fill, BackColor = _pal.AppBg };
+            int x = 36;
+
+            Label heading = MakeLabel("Remove Blitz NoAds", 20f, true, _pal.Text);
+            heading.Location = new Point(x, 24);
+            _optionsPanel.Controls.Add(heading);
+
+            Label desc = MakeLabel(
+                "This removes the Blitz NoAds app, its launcher shortcuts, the IFEO debugger " +
+                "values and the BlitzReal.exe hardlinks. The real Blitz install is not touched.",
+                10.5f, false, _pal.TextSecondary);
+            desc.Location = new Point(x, 64);
+            desc.AutoSize = false; desc.Size = new Size(548, 44);
+            _optionsPanel.Controls.Add(desc);
+
+            Label targetsCaption = MakeLabel("What will be removed", 11f, true, _pal.Text);
+            targetsCaption.Location = new Point(x, 116);
+            _optionsPanel.Controls.Add(targetsCaption);
+
+            CardPanel summary = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(548, 152) };
+            AddSummaryRow(summary, 14, "App directory", _targets.AppDir);
+            AddSummaryRow(summary, 40, "IFEO entries", "Blitz.exe Debugger values (HKLM, both registry views)");
+            AddSummaryRow(summary, 66, "Hardlinks", _targets.HardlinkReal + " + BlitzReal_wer.dll");
+            AddSummaryRow(summary, 92, "Uninstall entry", "HKCU\\" + Clean.UninstallKeyPath + "\\" + Clean.UninstallKeyName);
+            AddSummaryRow(summary, 118, "Start Menu", _targets.StartMenuDir);
+            _optionsPanel.Controls.Add(summary);
+
+            Label optionsCaption = MakeLabel("Options", 11f, true, _pal.Text);
+            optionsCaption.Location = new Point(x, 306);
+            _optionsPanel.Controls.Add(optionsCaption);
+
+            CardPanel cacheCard = new CardPanel { Palette = _pal, Location = new Point(x, 330), Size = new Size(548, 74) };
+            _chkCache = new FluentCheckBox
+            {
+                Palette = _pal,
+                Text = "Also wipe Blitz cache (Cache, Code Cache, Service Worker)",
+                Checked = true
+            };
+            _chkCache.AccessibleName = "Also wipe Blitz cache, code cache and service worker data";
+            _chkCache.Location = new Point(16, 10);
+            _chkCache.Size = new Size(cacheCard.Width - 32, 28);
+            cacheCard.Controls.Add(_chkCache);
+            Label cacheDesc = MakeLabel(
+                "Removes cached web content Blitz can rebuild. Nothing else is affected.",
+                9.5f, false, _pal.TextSecondary);
+            cacheDesc.BackColor = _pal.Surface;
+            cacheDesc.Location = new Point(48, 42);
+            cacheDesc.Size = new Size(cacheCard.Width - 64, 20);
+            cacheCard.Controls.Add(cacheDesc);
+            _optionsPanel.Controls.Add(cacheCard);
+
+            Label note = MakeLabel(
+                "Blitz itself stays installed and keeps working without the add-on.",
+                9.5f, false, _pal.TextSecondary);
+            note.Location = new Point(x, 416);
+            _optionsPanel.Controls.Add(note);
+
+            _btnRemove = new FluentButton
+            {
+                Palette = _pal,
+                Primary = true,
+                Text = "&Remove everything",
+                Location = new Point(390, 508),
+                Width = 194
+            };
+            _optionsPanel.Controls.Add(_btnRemove);
+            _btnCancel = new FluentButton
+            {
+                Palette = _pal,
+                Primary = false,
+                Text = "&Cancel",
+                Location = new Point(272, 508),
+                Width = 108
+            };
+            _optionsPanel.Controls.Add(_btnCancel);
+
+            host.Controls.Add(_optionsPanel);
+        }
+
+        private void AddSummaryRow(CardPanel card, int y, string caption, string value)
+        {
+            Label cap = MakeLabel(caption, 9.5f, true, _pal.TextSecondary);
+            cap.BackColor = _pal.Surface;
+            cap.AutoSize = false;
+            cap.Location = new Point(14, y);
+            cap.Size = new Size(148, 22);
+            cap.TextAlign = ContentAlignment.MiddleLeft;
+            card.Controls.Add(cap);
+
+            Label val = MakeLabel(value, 9f, false, _pal.Text);
+            val.Font = new Font("Consolas", 9f);
+            val.BackColor = _pal.Surface;
+            val.AutoSize = false;
+            val.AutoEllipsis = true;
+            val.Location = new Point(168, y);
+            val.Size = new Size(368, 22);
+            val.TextAlign = ContentAlignment.MiddleLeft;
+            card.Controls.Add(val);
+        }
+
+        private void BuildProgressPanel(Panel host)
+        {
+            _progressPanel = new Panel { Dock = DockStyle.Fill, BackColor = _pal.AppBg };
+            int x = 36;
+            Label heading = MakeLabel("Removing...", 20f, true, _pal.Text);
+            heading.Location = new Point(x, 30);
+            _progressPanel.Controls.Add(heading);
+
+            _statusLabel = MakeLabel("Preparing...", 10.5f, false, _pal.TextSecondary);
+            _statusLabel.Location = new Point(x, 74);
+            _statusLabel.AutoSize = false; _statusLabel.Size = new Size(548, 26);
+            _progressPanel.Controls.Add(_statusLabel);
+
+            _bar = new FluentProgressBar { Palette = _pal, Location = new Point(x, 112), Width = 548 };
+            _progressPanel.Controls.Add(_bar);
+
+            CardPanel logCard = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(548, 330) };
+            _logBox = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BorderStyle = BorderStyle.None,
+                BackColor = _pal.Surface,
+                ForeColor = _pal.TextSecondary,
+                Font = new Font("Consolas", 9f),
+                Location = new Point(12, 12),
+                Size = new Size(logCard.Width - 24, logCard.Height - 24)
+            };
+            logCard.Controls.Add(_logBox);
+            _progressPanel.Controls.Add(logCard);
+            host.Controls.Add(_progressPanel);
+        }
+
+        private void BuildDonePanel(Panel host)
+        {
+            _donePanel = new Panel { Dock = DockStyle.Fill, BackColor = _pal.AppBg };
+            int x = 36;
+            _doneCircle = new StatusCircle { Palette = _pal, Location = new Point(x, 40), Size = new Size(64, 64) };
+            _donePanel.Controls.Add(_doneCircle);
+            _doneHeading = MakeLabel("Blitz NoAds removed", 20f, true, _pal.Text);
+            _doneHeading.Location = new Point(x + 84, 52);
+            _donePanel.Controls.Add(_doneHeading);
+            _doneBody = MakeLabel("", 10.5f, false, _pal.TextSecondary);
+            _doneBody.Location = new Point(x, 128);
+            _doneBody.AutoSize = false; _doneBody.Size = new Size(548, 330);
+            _donePanel.Controls.Add(_doneBody);
+
+            _btnClose = new FluentButton { Palette = _pal, Primary = true, Text = "&Close", Location = new Point(452, 512) };
+            _btnClose.Click += delegate { Close(); };
+            _donePanel.Controls.Add(_btnClose);
+            host.Controls.Add(_donePanel);
+        }
+
+        private void ShowPage(Panel panel, bool fade)
+        {
+            _optionsPanel.Visible = panel == _optionsPanel;
+            _progressPanel.Visible = panel == _progressPanel;
+            _donePanel.Visible = panel == _donePanel;
+            if (panel == _progressPanel) { ControlBox = false; }
+            if (fade)
+            {
+                Opacity = 0.55;
+                _fadeTimer.Start();
+            }
+        }
+
+        private void StartCleanup()
+        {
+            _bar.Value = 0;
+            _bar.MarqueeMode = true;
+            _statusLabel.Text = "Preparing...";
+            ShowPage(_progressPanel, true);
+            ControlBox = false;
+            _marqueeTimer.Start();
+            _worker.RunWorkerAsync(_chkCache.Checked);
+        }
+
+        private void WorkerDoWork(object sender, DoWorkEventArgs e)
+        {
+            BackgroundWorker worker = (BackgroundWorker)sender;
+            bool wipeCache = e.Argument is bool ? (bool)e.Argument : false;
+            Clean.LogSink = delegate(string line) { worker.ReportProgress(-1, "LOG:" + line); };
+            Clean.ProgressSink = delegate(int percent, string label) { worker.ReportProgress(percent, label); };
+            try
+            {
+                e.Result = Clean.ExecuteCleanup(_targets, wipeCache);
+            }
+            finally
+            {
+                Clean.ProgressSink = null;
+            }
+        }
+
+        private void WorkerProgressChanged(object sender, ProgressChangedEventArgs e)
+        {
+            string state = e.UserState as string;
+            if (state == null) { return; }
+            if (state.StartsWith("LOG:", StringComparison.Ordinal))
+            {
+                _logBox.AppendText(state.Substring(4) + "\r\n");
+            }
+            else if (e.ProgressPercentage >= 0)
+            {
+                _bar.MarqueeMode = false;
+                _bar.Value = Math.Max(_bar.Minimum, Math.Min(_bar.Maximum, e.ProgressPercentage));
+                _statusLabel.Text = state;
+            }
+        }
+
+        private void WorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
+        {
+            _marqueeTimer.Stop();
+            _bar.MarqueeMode = false;
+            ControlBox = true;
+
+            if (e.Error != null)
+            {
+                ShowResult(true, "Removal failed", "Something went wrong while removing Blitz NoAds:\r\n\r\n" + e.Error.Message);
+                ExitCode = 1;
+                return;
+            }
+
+            List<string> failures = e.Result as List<string>;
+            if (failures == null || failures.Count > 0)
+            {
+                int count = failures == null ? 1 : failures.Count;
+                StringBuilder body = new StringBuilder();
+                body.Append("Blitz NoAds removal finished with ").Append(count).Append(" problem(s):\r\n\r\n");
+                if (failures != null)
+                {
+                    for (int i = 0; i < failures.Count; i++)
+                    {
+                        body.Append("- ").Append(failures[i]).Append("\r\n");
+                    }
+                }
+                body.Append("\r\nBlitz itself was left installed. The log above lists every step.");
+                ShowResult(true, count == 1 ? "Removal finished with 1 problem" : "Removal finished with problems", body.ToString());
+                ExitCode = 1;
+                return;
+            }
+
+            _bar.Value = 100;
+            _statusLabel.Text = "Done";
+            ShowResult(false, "Blitz NoAds removed",
+                "Blitz NoAds removed. Blitz itself was left installed.\r\n\r\n" +
+                "The app tree, launcher shortcuts, IFEO debugger values and hardlinks are gone." +
+                (_chkCache.Checked
+                    ? "\r\nThe Blitz cache was wiped."
+                    : "\r\nThe Blitz cache was kept."));
+            ExitCode = 0;
+            _completed = true;
+        }
+
+        private void ShowResult(bool isError, string heading, string body)
+        {
+            _completed = true;
+            _doneCircle.IsError = isError;
+            _doneCircle.Invalidate();
+            _doneHeading.Text = heading;
+            _doneBody.Text = body;
+            _donePanel.Visible = true;
+            ShowPage(_donePanel, true);
+            _btnClose.Focus();
         }
     }
 }

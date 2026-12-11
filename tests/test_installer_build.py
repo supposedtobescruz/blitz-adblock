@@ -31,9 +31,17 @@ CSC_CANDIDATES = [
 CSC = next((path for path in CSC_CANDIDATES if os.path.exists(path)), None)
 
 
-def _run(args, timeout=240, cwd=None, stdin=None, env=None):
+def _run(args, timeout=240, cwd=None, stdin=None, env=None, input=None):
     return subprocess.run(
-        args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, stdin=stdin, env=env
+        args,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        cwd=cwd,
+        stdin=stdin,
+        env=env,
+        input=input,
     )
 
 
@@ -442,6 +450,90 @@ class InstallerBuildTests(unittest.TestCase):
                 )
 
                 self.assertEqual(set(glob.glob(temp_prefix)), temp_before)
+            finally:
+                _remove_test_keys(env)
+
+    def _build_clean_exe(self, tmp):
+        out_dir = os.path.join(tmp, "installer")
+        build = _build(out_dir, "-NoManifest")
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        return os.path.join(out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version())
+
+    def test_clean_no_gui_cancel_keeps_everything(self):
+        # --no-gui keeps the console gate: an answer other than SIL cancels
+        # with exit 0 and removes nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_exe = self._build_clean_exe(tmp)
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            env.pop("BLITZ_NOADS_CACHE_WIPE", None)
+            try:
+                app_dir = _prepare_installed_scripts(install_root)
+                run = _run([clean_exe, "--no-gui"], timeout=120, env=env, input="no\n")
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, 0, output)
+                self.assertIn("Type SIL to proceed: ", run.stdout)
+                self.assertIn("cancelled", run.stdout)
+                self.assertTrue(
+                    os.path.isdir(app_dir),
+                    "--no-gui cancel must leave the app tree intact",
+                )
+                self.assertTrue(
+                    os.path.isfile(os.path.join(app_dir, "scripts", "uninstall.ps1"))
+                )
+            finally:
+                _remove_test_keys(env)
+
+    def test_clean_no_gui_sil_confirms_and_removes_app_tree(self):
+        # --no-gui with SIL then "n" removes the app tree, skips the cache and
+        # never touches the real %APPDATA%\Blitz cache path.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_exe = self._build_clean_exe(tmp)
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            env.pop("BLITZ_NOADS_CACHE_WIPE", None)
+            try:
+                app_dir = _prepare_installed_scripts(install_root)
+                run = _run(
+                    [clean_exe, "--no-gui"], timeout=180, env=env, input="SIL\nn\n"
+                )
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, 0, output)
+                self.assertIn(
+                    "Wipe Blitz cache (Cache, Code Cache, Service Worker)? [y/N]: ",
+                    run.stdout,
+                )
+                self.assertIn("cache wipe not requested", run.stdout)
+                self.assertNotIn("deleted cache dir", run.stdout)
+                self.assertFalse(
+                    os.path.isdir(os.path.join(install_root, "BlitzNoAds", "app")),
+                    "confirmed --no-gui run must remove the app tree",
+                )
+                self.assertFalse(os.path.exists(app_dir))
+            finally:
+                _remove_test_keys(env)
+
+    def test_clean_default_args_force_console_hook(self):
+        # Pins the GUI decision fallback: the default (no args) invocation is
+        # the GUI path on an interactive desktop, and BLITZ_NOADS_TEST_FORCE_CONSOLE=1
+        # is the documented test hook that swaps in the console flow.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_exe = self._build_clean_exe(tmp)
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            env.pop("BLITZ_NOADS_CACHE_WIPE", None)
+            env["BLITZ_NOADS_TEST_FORCE_CONSOLE"] = "1"
+            try:
+                app_dir = _prepare_installed_scripts(install_root)
+                run = _run([clean_exe], timeout=120, env=env, input="no\n")
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, 0, output)
+                self.assertIn("Type SIL to proceed: ", run.stdout)
+                self.assertIn("cancelled", run.stdout)
+                self.assertTrue(os.path.isdir(app_dir))
             finally:
                 _remove_test_keys(env)
 

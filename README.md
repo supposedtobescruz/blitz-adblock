@@ -39,7 +39,8 @@ load and frame-time spikes. This project targets that Blitz traffic only.
   loopback filtering proxy that can log blocked `CONNECT` hosts; fail-closed.
 - **Installer exes.** `BlitzNoAds-Setup-<version>.exe` (Fluent GUI or
   `--silent`) installs and patches the wiring; `BlitzNoAds-Clean-<version>.exe`
-  removes the install, wiring and shortcuts even when the app folder is gone.
+  removes the install, wiring and shortcuts even when the app folder is gone
+  (Fluent GUI by default; `--no-gui` and `--silent` console modes kept).
 - **Update protection.** Setup registers an IFEO redirect (on by default) so
   Blitz relaunching itself after an update still lands in the wrapper and
   keeps blocking, with no manual re-retargeting. The wrapper spawns the real
