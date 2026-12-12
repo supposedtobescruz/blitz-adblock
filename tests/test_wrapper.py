@@ -324,6 +324,70 @@ class WrapperTests(unittest.TestCase):
             self._log_text().count("refreshed hardlink"), log_before + 1
         )
 
+    def test_update_cycle_replace_and_relaunch(self):
+        # Issue #12 scenario, CI-runnable form: Blitz v1 installed and
+        # launched through the wrapper; a self-update rename-replaces
+        # Blitz.exe with v2 (new version resource); the next launch must
+        # refresh the BlitzReal hardlink to v2 and spawn v2 with the
+        # original arguments preserved. This cannot observe a REAL Blitz
+        # updater (none exists on CI runners) — it pins the wrapper
+        # contract the real update relies on.
+        def _sha256(path):
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+
+        def _build_variant(name, file_version):
+            source = os.path.join(self.build, name + ".cs")
+            # Assembly attributes must follow ALL using directives (CS1529
+            # on the in-box csc), so splice them between the recorder's
+            # using block and its type declaration.
+            body = RECORDER_SOURCE.split("internal static class", 1)[1]
+            variant = (
+                "using System;\n"
+                "using System.Diagnostics;\n"
+                "using System.IO;\n"
+                "using System.Reflection;\n"
+                "using System.Text;\n"
+                + ('[assembly: AssemblyFileVersion("%s")]\n' % file_version)
+                + ('[assembly: AssemblyVersion("%s")]\n' % file_version)
+                + "\ninternal static class"
+                + body
+            )
+            with open(source, "w", encoding="ascii") as fh:
+                fh.write(variant)
+            exe = os.path.join(self.build, name + ".exe")
+            _csc(
+                [
+                    "/target:exe",
+                    "/optimize+",
+                    "/out:" + exe,
+                    "/reference:" + os.path.join(self.framework, "System.dll"),
+                    source,
+                ],
+                self.framework,
+            )
+            return exe
+
+        v1 = _build_variant("FakeBlitzV1", "1.0.0.0")
+        v2 = _build_variant("FakeBlitzV2", "2.0.0.0")
+        if _sha256(v1) == _sha256(v2):
+            self.skipTest("variant builds are byte-identical; cannot distinguish")
+
+        hash_v1 = _sha256(v1)
+        hash_v2 = _sha256(v2)
+        shutil.copy2(v1, self.target)
+        exe_name, argv = self._run(["--autostart"])
+        self.assertEqual(exe_name, "FakeReal.exe")
+        self.assertEqual(_sha256(self.real), hash_v1)
+
+        # Updater-style rename-replace, then the relaunch IFEO would deliver.
+        os.replace(v2, self.target)
+        exe_name, argv = self._run(["--autostart"])
+        self.assertEqual(exe_name, "FakeReal.exe")
+        self.assertIn("--autostart", argv)
+        self.assertEqual(_sha256(self.real), hash_v2)
+        self.assertGreaterEqual(self._log_text().count("refreshed hardlink"), 2)
+
     def test_deleted_hardlink_is_recreated(self):
         self._run(["--updated"])
         os.remove(self.real)
