@@ -79,18 +79,49 @@ jobs:
           $notes = @('', '## VirusTotal', '', 'Binaries were submitted to VirusTotal before publishing. Query the SHA256 hash to see the scan report:', '') + $links
           ($notes -join "`n") | Set-Content -LiteralPath build/installer/vt-release-notes.txt -Encoding utf8 -NoNewline
 
+      # Changelog gate: the matching `## [x.y.z]` section of CHANGELOG.md
+      # must exist; it is embedded into the release notes automatically so
+      # the GitHub release always carries the full changelog entry.
+      - name: Extract changelog section for release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $lines = Get-Content CHANGELOG.md
+          $start = -1
+          $end = $lines.Count
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match ('^## \[' + [regex]::Escape($version) + '\]')) { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md has no section for version $version; refusing to publish without a changelog entry" }
+          for ($j = $start + 1; $j -lt $lines.Count; $j++) {
+            if ($lines[$j] -match '^## \[') { $end = $j; break }
+          }
+          $section = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+          if (-not $section) { throw "CHANGELOG section for $version is empty" }
+          $section | Set-Content -LiteralPath build/installer/changelog-section.md -Encoding utf8 -NoNewline
+          Write-Host "changelog section for ${version}: $(($section -split "`n").Count) line(s)"
+
       - name: Attach installer to the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
+          $vtNotes = ''
+          if (Test-Path build/installer/vt-release-notes.txt) { $vtNotes = (Get-Content build/installer/vt-release-notes.txt -Raw).Trim() }
+          $changelog = ''
+          if (Test-Path build/installer/changelog-section.md) { $changelog = (Get-Content build/installer/changelog-section.md -Raw).Trim() }
+          $notesParts = @("BlitzNoAds installer binaries for $tag. Verify your download against SHA256SUMS.txt. The binaries are currently unsigned and SmartScreen may warn.")
+          if ($vtNotes) { $notesParts += $vtNotes }
+          if ($changelog) { $notesParts += "## Changelog`n`n$changelog" }
+          $notesFile = 'build/installer/release-notes.md'
+          ($notesParts -join "`n`n") | Set-Content -LiteralPath $notesFile -Encoding utf8 -NoNewline
           gh release view $tag --repo "${{ github.repository }}" 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            $vtNotes = ''
-            if (Test-Path build/installer/vt-release-notes.txt) { $vtNotes = Get-Content build/installer/vt-release-notes.txt -Raw }
-            $notes = "BlitzNoAds installer binaries for $tag. Verify your download against SHA256SUMS.txt. The binaries are currently unsigned and SmartScreen may warn.`n$vtNotes"
-            gh release create $tag --repo "${{ github.repository }}" --title "BlitzNoAds $tag" --notes $notes
+            gh release create $tag --repo "${{ github.repository }}" --title "BlitzNoAds $tag" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "failed to create release $tag" }
           }
+          gh release edit $tag --repo "${{ github.repository }}" --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) { throw "failed to update release notes for $tag" }
           gh release upload $tag build/installer/BlitzNoAds-*.exe build/installer/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
