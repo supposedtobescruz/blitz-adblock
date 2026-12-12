@@ -114,7 +114,7 @@ Wpis odinstalowywania jest rejestrowany w
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds`,
 dzięki czemu **Settings > Apps > Installed apps > Blitz NoAds > Uninstall**
 przywraca oryginalne okablowanie przez `scripts\uninstall.ps1` (folder
-aplikacji można następnie usunąć ręcznie). `BlitzNoAds-Clean-0.1.0.exe`
+aplikacji można następnie usunąć ręcznie). `BlitzNoAds-Clean-<version>.exe`
 usuwa instalację, okablowanie i skróty. Aby zamiast tego zbudować instalator
 lokalnie, uruchom
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`;
@@ -256,6 +256,13 @@ Zgłaszaj luki prywatnie przez GitHub Security Advisories — zob.
 [SECURITY.md](SECURITY.md). Nigdy nie wklejaj `build\verify-netlog.json`
 ani pełnych adresów URL żądań do publicznego zgłoszenia; zamiast tego
 udostępnij wynik `diagnose.py`.
+
+## Zasady podpisywania kodu
+
+Podpisywanie nie jest jeszcze aktywne; wniosek jest w toku (zobacz
+[docs/signpath-setup.md](docs/signpath-setup.md)). Kompilacje bez podpisu
+weryfikuj przez `SHA256SUMS.txt` i VirusTotal; szczegóły są w angielskim
+README.
 
 ## Licencja
 

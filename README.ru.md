@@ -97,7 +97,7 @@
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds`, поэтому
 **Settings > Apps > Installed apps > Blitz NoAds > Uninstall** восстанавливает
 исходную проводку через `scripts\uninstall.ps1` (папку приложения затем можно
-удалить вручную). `BlitzNoAds-Clean-0.1.0.exe` удаляет установку, проводку
+удалить вручную). `BlitzNoAds-Clean-<version>.exe` удаляет установку, проводку
 и ярлыки. Чтобы вместо этого собрать установщик локально, выполните
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`;
 вывод попадает в `build\installer\`.
@@ -223,6 +223,13 @@ fail-closed: если он умирает, у Blitz нет сети. Подро�
 Сообщайте об уязвимостях приватно через GitHub Security Advisories — см.
 [SECURITY.md](SECURITY.md). Никогда не вставляйте `build\verify-netlog.json` или полные
 URL запросов в публичный issue; вместо этого делитесь выводом `diagnose.py`.
+
+## Политика подписи кода
+
+Подпись пока не активна; заявка в процессе (см.
+[docs/signpath-setup.md](docs/signpath-setup.md)). Проверяйте неподписанные
+сборки через `SHA256SUMS.txt` и VirusTotal; подробности — в английской
+версии README.
 
 ## Лицензия
 

@@ -106,7 +106,7 @@ hedefler.
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds` altında
 bir kaldırma girdisi kaydedilir, böylece **Settings > Apps > Installed apps >
 Blitz NoAds > Uninstall** özgün bağlantıları `scripts\uninstall.ps1` ile geri
-yükler (uygulama klasörü sonrasında elle silinebilir). `BlitzNoAds-Clean-0.1.0.exe`
+yükler (uygulama klasörü sonrasında elle silinebilir). `BlitzNoAds-Clean-<version>.exe`
 kurulumu, bağlantıları ve kısayolları kaldırır. Bunun yerine yükleyiciyi yerelde
 derlemek için `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`
 komutunu çalıştırın; çıktı `build\installer\` klasörüne yazılır.
@@ -242,6 +242,13 @@ Güvenlik açıklarını GitHub Security Advisories üzerinden gizlice bildirin 
 bkz. [SECURITY.md](SECURITY.md). `build\verify-netlog.json` dosyasını veya tam
 istek URL'lerini herkese açık bir soruna asla yapıştırmayın; bunun yerine
 `diagnose.py` çıktısını paylaşın.
+
+## Kod imzalama ilkesi
+
+İmzalama henüz etkin değil; başvuru sürüyor (bkz.
+[docs/signpath-setup.md](docs/signpath-setup.md)). İmzasız derlemeleri
+`SHA256SUMS.txt` ve VirusTotal ile doğrulayın; ayrıntılar İngilizce
+README'dedir.
 
 ## Lisans
 

@@ -27,6 +27,22 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      # Node is required by the PAC JS evaluation tests; without this step
+      # they silently skip whenever the runner image changes. Node 22 (LTS)
+      # via actions/setup-node v4.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Assert node and Framework csc are present (no silent skips)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw 'node is not on PATH; PAC JS tests would silently skip' }
+          Write-Host "node: $(node --version)"
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path -LiteralPath $csc)) { throw "csc.exe missing at $csc; installer build tests would silently skip" }
+          Write-Host "csc: $csc present"
+
       - name: Install dev runner
         # pytest 8.x supports Python 3.9; pytest 9 dropped it.
         run: python -m pip install --upgrade pip "pytest>=8,<9"

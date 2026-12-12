@@ -101,6 +101,26 @@ source. To build it locally, run
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`; the
 output lands in `build\installer\`.
 
+### Clean.exe (standalone remover)
+
+`BlitzNoAds-Clean-<version>.exe` removes the install, wiring and shortcuts
+even when the app folder is already gone; Blitz itself is left installed.
+An interactive double-click opens a GUI; `--no-gui` keeps the console flow
+with its prompts, `--silent` skips every prompt (used by the auto-updater),
+and `--dry-run` prints the plan and changes nothing. `--silent` never wipes
+Blitz caches unless `BLITZ_NOADS_CACHE_WIPE=1` is set.
+
+### Wrapper and IFEO update protection
+
+Setup ships `BlitzNoAdsWrapper.exe` (`installer/BlitzNoAdsWrapper.cs`) and,
+on by default, registers it as the Image File Execution Options (IFEO)
+`Debugger` for `Blitz.exe` in both registry views (`-SkipIfeo` opts out; the
+choice is remembered). When Blitz relaunches itself after an update, Windows
+starts the wrapper instead; the wrapper spawns the real `BlitzReal.exe`
+hardlink next to the installed app, so the launch still goes through the
+blocking path with no manual re-retargeting. A `Debugger` value owned by
+another tool is never overwritten.
+
 ### Blitz-scoped PAC
 
 1. Generate the PAC artifacts from the domain list:
@@ -110,7 +130,7 @@ output lands in `build\installer\`.
    ```
 
    Output goes to `build\`: `blitz.pac` (readable), `blitz-min.pac` (compact
-   regex), `blitz-pac-url.txt` (percent-encoded `data:` URL, ~5.7k characters).
+   regex), `blitz-pac-url.txt` (percent-encoded `data:` URL, ~6.1k characters).
 
    No Python installed? `powershell -ExecutionPolicy Bypass -File
    scripts\make_pac.ps1` writes byte-identical files.
@@ -186,8 +206,10 @@ What it does:
   prints `nothing to restore` and exits 0;
 - the optional hosts block is **not** removed by default. If a managed block is
   detected the script prints a note; pass `-RevertHosts` from an elevated shell
-  to remove it. A hosts revert failure (for example without elevation) only
-  prints a warning and does not abort the shortcut/registry restore.
+  to remove it. A hosts revert failure (for example without elevation) prints a
+  warning and increments the failure count: the remaining shortcut/registry
+  restore continues, but the state file is **not** archived and the script
+  exits 1.
 
 ### Optional: local proxy mode
 
@@ -304,6 +326,18 @@ an unbounded log.
 Note that syncing only re-encodes the domain list that is already checked in. It
 does not discover new ad domains; add those to `domains.txt` and the next sync
 picks them up.
+
+### Auto-update check
+
+Before the PAC sync, `launch_noads.ps1` runs `scripts\check_update.py`
+against GitHub releases. When a newer release exists it prompts with the new
+tag, the current version, the asset name, its size and host; only after the
+user confirms does it download (https, github.com/githubusercontent.com
+hosts only, size-checked) and run the downloaded Setup elevated with
+`--silent`. Declining, or any check/download/install failure, is logged and
+ignored — an update problem never blocks the Blitz launch. Pass
+`-SkipUpdateCheck` to opt out for a launch; the check is also skipped when
+dialogs are disabled.
 
 ### Cache clearing
 

@@ -11,7 +11,10 @@
 <a href="https://github.com/supposedtobescruz/blitz-adblock/releases"><img src="https://img.shields.io/github/v/release/supposedtobescruz/blitz-adblock" alt="Latest release"></a>
 </p>
 
-> Research notes and tooling, not a fork of Blitz. The default path passes a
+> Research notes and tooling, not a fork of Blitz. This project is not
+> affiliated with Blitz.gg; the Blitz name and trademarks belong to their
+> owner, and the logo/favicon shown here are used only for identification
+> (see [assets/NOTICE.md](assets/NOTICE.md)). The default path passes a
 > `data:` PAC URL to this Blitz process only; everything else on the system is
 > unaffected. The full manual is in [docs/README-DETAIL.md](docs/README-DETAIL.md).
 
@@ -100,7 +103,7 @@ An uninstall entry is registered under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds`, so
 **Settings > Apps > Installed apps > Blitz NoAds > Uninstall** restores the
 original wiring via `scripts\uninstall.ps1` (the app folder can then be
-deleted manually). `BlitzNoAds-Clean-0.1.0.exe` removes the install, wiring
+deleted manually). `BlitzNoAds-Clean-<version>.exe` removes the install, wiring
 and shortcuts. To build the installer locally instead, run
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`;
 output lands in `build\installer\`.
@@ -229,11 +232,14 @@ request URLs into a public issue; share `diagnose.py` output instead.
 
 ## Code signing policy
 
-Release binaries (`BlitzNoAds-Setup`, `BlitzNoAds-Clean`,
-`BlitzNoAds-Wrapper`) are submitted for code signing before publishing.
-Builds created before the signing setup landed are unsigned; their
-SHA256 hashes are published in `SHA256SUMS.txt` and on VirusTotal for
-verification.
+Signing is being set up and is not active yet: the submitted-for-signing
+pipeline will submit release binaries (`BlitzNoAds-Setup`,
+`BlitzNoAds-Clean`, `BlitzNoAdsWrapper`) for code signing before publishing
+once it is active, and until then builds are unsigned. Unsigned builds are
+verified via the SHA256 hashes published in `SHA256SUMS.txt` and on
+VirusTotal. The signing application is in progress; see
+[docs/signpath-setup.md](docs/signpath-setup.md) for the setup. The policy
+below is the policy that will govern signing once it is active.
 
 Free code signing provided by [SignPath.io](https://about.signpath.io),
 certificate by [SignPath Foundation](https://signpath.org).
@@ -253,4 +259,6 @@ certificate by [SignPath Foundation](https://signpath.org).
 
 Released under the MIT License; see [LICENSE](LICENSE) for the full text.
 The vendored Public Suffix List snapshot is distributed under MPL-2.0
-(see [data/README.md](data/README.md)).
+(see [data/README.md](data/README.md)). Third-party image assets and
+trademarks are not covered by the MIT License; see
+[assets/NOTICE.md](assets/NOTICE.md).

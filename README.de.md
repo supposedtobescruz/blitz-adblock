@@ -110,7 +110,7 @@ Ein Deinstallationseintrag wird unter
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds` registriert,
 sodass **Settings > Apps > Installed apps > Blitz NoAds > Uninstall** die
 ursprüngliche Verdrahtung über `scripts\uninstall.ps1` wiederherstellt (der
-App-Ordner kann danach manuell gelöscht werden). `BlitzNoAds-Clean-0.1.0.exe`
+App-Ordner kann danach manuell gelöscht werden). `BlitzNoAds-Clean-<version>.exe`
 entfernt Installation, Verdrahtung und Verknüpfungen. Um den Installer stattdessen
 lokal zu bauen, führen Sie
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1` aus; die
@@ -250,6 +250,13 @@ Melden Sie Schwachstellen privat über GitHub Security Advisories — siehe
 [SECURITY.md](SECURITY.md). Fügen Sie `build\verify-netlog.json` oder
 vollständige Anfrage-URLs niemals in ein öffentliches Issue ein; teilen Sie
 stattdessen die Ausgabe von `diagnose.py`.
+
+## Richtlinie zur Code-Signierung
+
+Die Signierung ist noch nicht aktiv; der Antrag läuft (siehe
+[docs/signpath-setup.md](docs/signpath-setup.md)). Prüfen Sie unsignierte
+Builds über `SHA256SUMS.txt` und VirusTotal; Details stehen in der
+englischen README.
 
 ## Lizenz
 

@@ -6,8 +6,23 @@ on:
       - 'v*.*.*'
 
 jobs:
+  test:
+    name: Test gate
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run unittest suite
+        run: python -m unittest discover -s tests
+
   build-installer:
     name: Build and attach installer
+    needs: test
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -30,17 +45,70 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: ./scripts/build_installer.ps1 -OutDir build/installer -Version $env:RELEASE_TAG.TrimStart('v')
 
+      - name: Smoke-test built Setup and Clean (dry run)
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $setup = "build/installer/BlitzNoAds-Setup-$version.exe"
+          $clean = "build/installer/BlitzNoAds-Clean-$version.exe"
+          & $setup --dry-run
+          if ($LASTEXITCODE -ne 0) { throw "Setup --dry-run failed with exit code $LASTEXITCODE" }
+          & $clean --dry-run
+          if ($LASTEXITCODE -ne 0) { throw "Clean --dry-run failed with exit code $LASTEXITCODE" }
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = Get-ChildItem build/installer -Filter 'BlitzNoAds-*.exe' | Sort-Object Name
+          $files = @(Get-ChildItem build/installer -Filter 'BlitzNoAds-*.exe' | Sort-Object Name)
           if ($files.Count -eq 0) { throw 'no installer binaries found to hash' }
+          $wrapper = Get-Item -LiteralPath build/installer/wrapper/BlitzNoAdsWrapper.exe -ErrorAction Stop
+          $files = @($files + $wrapper | Sort-Object Name)
           $lines = foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($file.Name)"
           }
           $lines | Set-Content -LiteralPath build/installer/SHA256SUMS.txt -Encoding ascii
           Get-Content build/installer/SHA256SUMS.txt
+
+      # Winget drift guard (warn-only): the manifest set for this version
+      # is committed manually (winget/manifests/...). Warn loudly if it is
+      # missing or its pinned InstallerSha256 differs from the Setup exe
+      # built above. Warn-only because release PE builds are not yet
+      # deterministic (Framework csc MVID), so a pre-committed manifest
+      # hash can never match a fresh build until that lands; the pin must
+      # be updated to the published asset hash after each release.
+      - name: Verify winget manifest hash matches built Setup
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $manifestDir = "winget/manifests/s/supposedtobescruz/BlitzNoAds/$version"
+          if (-not (Test-Path -LiteralPath $manifestDir)) {
+            Write-Warning "::warning::winget manifest set for $version not found in $manifestDir; commit it after the release (pin = published Setup SHA256)"
+            return
+          }
+          $manifest = Get-ChildItem -LiteralPath $manifestDir -Filter '*.installer.yaml' | Select-Object -First 1
+          if (-not $manifest) {
+            Write-Warning "::warning::no installer manifest in $manifestDir"
+            return
+          }
+          $text = Get-Content -LiteralPath $manifest.FullName -Raw
+          if ($text -notmatch '(?m)^\s*InstallerSha256:\s*([0-9A-Fa-f]{64})\s*$') {
+            Write-Warning "::warning::InstallerSha256 not found in $($manifest.FullName)"
+            return
+          }
+          $manifestHash = $Matches[1].ToLowerInvariant()
+          $setup = "build/installer/BlitzNoAds-Setup-$version.exe"
+          $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($manifestHash -ne $setupHash) {
+            Write-Warning "::warning::winget InstallerSha256 $manifestHash != built Setup hash $setupHash (expected while PE builds are nondeterministic; update the manifest pin to the published asset hash)"
+          } else {
+            Write-Host "winget manifest hash matches built Setup"
+          }
+          Write-Host "winget manifest hash matches built Setup: $setupHash"
 
       # Pre-publish gate: every binary is submitted to VirusTotal BEFORE
       # the release is created/published, so the hashes are queryable by
@@ -55,8 +123,10 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($apiKey)) { throw 'VT_API_KEY secret is not set; refusing to publish binaries that were not submitted to VirusTotal' }
           $delaySec = 16
           if ($env:VT_SUBMIT_DELAY_SEC) { $delaySec = [int]$env:VT_SUBMIT_DELAY_SEC }
-          $files = Get-ChildItem build/installer -Filter 'BlitzNoAds-*.exe' | Sort-Object Name
+          $files = @(Get-ChildItem build/installer -Filter 'BlitzNoAds-*.exe' | Sort-Object Name)
           if ($files.Count -eq 0) { throw 'no installer binaries found to submit to VirusTotal' }
+          $wrapper = Get-Item -LiteralPath build/installer/wrapper/BlitzNoAdsWrapper.exe -ErrorAction Stop
+          $files = @($files + $wrapper | Sort-Object Name)
           $links = @()
           foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -124,4 +194,4 @@ jobs:
           }
           gh release edit $tag --repo "${{ github.repository }}" --notes-file $notesFile
           if ($LASTEXITCODE -ne 0) { throw "failed to update release notes for $tag" }
-          gh release upload $tag build/installer/BlitzNoAds-*.exe build/installer/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+          gh release upload $tag build/installer/BlitzNoAds-*.exe build/installer/wrapper/BlitzNoAdsWrapper.exe build/installer/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"

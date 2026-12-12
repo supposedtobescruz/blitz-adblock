@@ -97,7 +97,7 @@ Une entrée de désinstallation est enregistrée sous
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds`, de sorte que
 **Settings > Apps > Installed apps > Blitz NoAds > Uninstall** restaure le
 câblage d'origine via `scripts\uninstall.ps1` (le dossier de l'application peut ensuite être
-supprimé manuellement). `BlitzNoAds-Clean-0.1.0.exe` supprime l'installation, le câblage
+supprimé manuellement). `BlitzNoAds-Clean-<version>.exe` supprime l'installation, le câblage
 et les raccourcis. Pour compiler l'installateur localement à la place, exécutez
 `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1` ;
 la sortie arrive dans `build\installer\`.
@@ -223,6 +223,13 @@ dans `tests/` (`python -m unittest discover -s tests -v`) ; la CI tourne sur
 Signalez les vulnérabilités en privé via GitHub Security Advisories — voir
 [SECURITY.md](SECURITY.md). Ne collez jamais `build\verify-netlog.json` ni des URL de requêtes complètes
 dans une issue publique ; partagez plutôt la sortie de `diagnose.py`.
+
+## Politique de signature de code
+
+La signature n'est pas encore active ; la demande est en cours (voir
+[docs/signpath-setup.md](docs/signpath-setup.md)). Vérifiez les builds non
+signés via `SHA256SUMS.txt` et VirusTotal ; les détails sont dans le README
+en anglais.
 
 ## Licence
 

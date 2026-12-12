@@ -119,7 +119,7 @@ Se registra una entrada de desinstalación en
 modo que **Settings > Apps > Installed apps > Blitz NoAds > Uninstall**
 restaura el cableado original mediante `scripts\uninstall.ps1` (la carpeta
 de la aplicación puede eliminarse manualmente después).
-`BlitzNoAds-Clean-0.1.0.exe` elimina la instalación, el cableado y los
+`BlitzNoAds-Clean-<version>.exe` elimina la instalación, el cableado y los
 accesos directos. Para compilar el instalador localmente en su lugar,
 ejecuta `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`;
 la salida va a `build\installer\`.
@@ -259,6 +259,13 @@ Informa de vulnerabilidades en privado mediante GitHub Security Advisories —
 consulta [SECURITY.md](SECURITY.md). Nunca pegues `build\verify-netlog.json`
 ni URL de solicitudes completas en una incidencia pública; comparte en su
 lugar la salida de `diagnose.py`.
+
+## Política de firma de código
+
+La firma aún no está activa; la solicitud está en curso (véase
+[docs/signpath-setup.md](docs/signpath-setup.md)). Verifica las
+compilaciones sin firmar con `SHA256SUMS.txt` y VirusTotal; los detalles
+están en el README en inglés.
 
 ## Licencia
 

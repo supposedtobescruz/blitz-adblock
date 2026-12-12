@@ -286,6 +286,15 @@ if ($manifestLines.Count -gt 0) {
     (New-Object System.Text.UTF8Encoding $false))
 Write-Host "SHA256SUMS.txt: $($manifestEntries.Count) files"
 
+# Normalize staged file timestamps (in deterministic sorted order) before
+# archiving so the payload zip entry times do not depend on copy times.
+# Entry naming is unchanged. Note: the PE binaries stay nondeterministic
+# regardless (Framework csc embeds a fresh MVID per build).
+$zipTimestamp = [System.DateTime]::new(1980, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+foreach ($stagedFile in @(Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName)) {
+    $stagedFile.LastWriteTimeUtc = $zipTimestamp
+}
+
 $zip = Join-Path $OutDir 'payload.zip'
 if (Test-Path -LiteralPath $zip) {
     Remove-Item -LiteralPath $zip -Force
