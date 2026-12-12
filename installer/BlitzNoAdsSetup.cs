@@ -37,7 +37,7 @@ namespace BlitzNoAds
         // scripts\build_installer.ps1 fails the build when this drifts from
         // the pyproject.toml version (the generated AssemblyInfo file cannot
         // be used here: this file declares its own assembly attributes).
-        internal const string Version = "0.1.2";
+        internal const string Version = "0.1.3";
 
         // Child process currently spawned by RunInstaller, tracked so the GUI
         // cancel path can kill it. Null outside a spawn.

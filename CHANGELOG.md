@@ -11,6 +11,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Nothing yet.
 
+## [0.1.3] - 2026-12-13
+
+### Added
+
+- Fluent GUI for `BlitzNoAds-Clean` (options/progress/done pages,
+  cache-wipe option; `--no-gui` and `--silent` console contracts kept).
+- README translations (Türkçe, Deutsch, Español, Polski,
+  Português-BR, Français, Русский) with a language switcher.
+- Release pipeline: test gate before publishing, dry-run smoke on the
+  built exes, Wrapper included in SHA256SUMS/VirusTotal/release assets,
+  changelog section auto-embedded into release notes, payload zip
+  timestamp normalization.
+
+### Fixed
+
+- Clean no longer reports success after a failed uninstall: failures
+  are recorded and the app tree/wiring state are kept for retry. The
+  registered uninstaller now removes its own entry and the app tree.
+- Setup discovers the Blitz install location (registry) and skips
+  update protection with a clear warning when Blitz is not found;
+  the previous install is kept until the new one is proven
+  (rollback on failure).
+- GUI install/clean can be cancelled (with child-process kill) and
+  time out cleanly; concurrent Setup/Clean runs are refused via a
+  single-instance mutex; partial failures are reported per step.
+- Local proxy tunnels no longer die after 10 s idle and response
+  relay is framing-aware; session watcher is single-instance and
+  still watches after inconclusive boot verdicts; proxy mode keeps
+  update protection after a Blitz self-update.
+- Update checks back off after failures; update downloads verify
+  the host (dot-boundary) and SHA256SUMS before elevated install.
+- Hosts writes are atomic and refuse empty domain lists; backups
+  are pruned.
+- `verify.py` counts only proxy-refusal errors as blocked;
+  `diagnose.py` output redacts username and URLs.
+- PowerShell/Python PAC parity on overlapping PSL exception rules;
+  the Python resolver requires >= 3.9 with a probe timeout.
+- Wrapper hardlink refresh also triggers on write-time divergence
+  (same-size rename-replaced updates).
+
 ## [0.1.2] - 2026-12-10
 
 ### Fixed
