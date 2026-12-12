@@ -108,6 +108,64 @@ if ($testOverrides) {
     Write-InstallLog 'hermetic test overrides active (BLITZ_NOADS_TEST_* env)'
 }
 
+# --- Blitz install directory resolution ---------------------------------------
+# Order: explicit -BlitzInstallDir / BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR, then
+# registry discovery (HKCU and HKLM Uninstall InstallLocation, both views),
+# then the default %LOCALAPPDATA%\Programs\Blitz.
+function Resolve-BlitzInstallDir {
+    if (-not [string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
+        return $BlitzInstallDir.Trim().TrimEnd('\')
+    }
+    $candidate = ''
+    $uninstallRoots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKCU:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    foreach ($root in $uninstallRoots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($subKey in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $subKey.PSPath -ErrorAction Stop
+                $location = ([string]$props.InstallLocation).Trim().Trim('"').TrimEnd('\')
+                if ([string]::IsNullOrWhiteSpace($location)) { continue }
+                if (Test-Path -LiteralPath (Join-Path $location 'Blitz.exe')) {
+                    return $location
+                }
+                if ([string]::IsNullOrEmpty($candidate) -and
+                    ([string]$props.DisplayName -like '*Blitz*') -and
+                    ($location -like '*\Blitz')) {
+                    $candidate = $location
+                }
+            }
+            catch {
+                continue
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        return $candidate
+    }
+    return (Join-Path $env:LOCALAPPDATA 'Programs\Blitz')
+}
+
+$blitzDirResolved = Resolve-BlitzInstallDir
+$blitzExeResolved = Join-Path $blitzDirResolved 'Blitz.exe'
+$blitzFound = Test-Path -LiteralPath $blitzExeResolved
+if (-not $blitzFound) {
+    Write-InstallLog "WARNING: Blitz not found at $blitzExeResolved; update protection skipped - rerun Setup after installing Blitz"
+}
+
+# Step results written to build\install-result.json at the end of the run.
+$resultPac = 'failed'
+$resultShortcuts = 'skipped'
+$resultIfeo = 'skipped'
+$resultUninstallRegistration = 'skipped'
+$resultRetarget = 'skipped'
+$shortcutStepFailed = $false
+$wrapperConfigFailed = $false
+
 # --- fatal payload check -----------------------------------------------------
 $launcher = Join-Path $Base 'launch_noads.ps1'
 $retarget = Join-Path $Base 'retarget_shortcuts.ps1'
@@ -159,6 +217,7 @@ catch {
 }
 
 if ($WhatIf) {
+    $resultPac = 'skipped'
     Write-InstallLog "[WhatIf] would generate PAC into $BuildDir (sync_pac.py, make_pac.py and make_pac.ps1 skipped)"
 }
 else {
@@ -208,9 +267,11 @@ else {
     }
 
     if (Test-Path -LiteralPath $pacUrl) {
+        $resultPac = 'ok'
         Write-InstallLog "PAC generated: $pacUrl"
     }
     else {
+        $resultPac = 'failed'
         Write-InstallLog ('WARNING: PAC generation failed. launch_noads.ps1 will retry ' +
             'on the first launch, but Blitz may start without the PAC until then.')
     }
@@ -235,13 +296,17 @@ if (-not $SkipShortcuts) {
         }
         & $retarget @retargetArgs
         if ($WhatIf) {
+            $resultRetarget = 'skipped'
             Write-InstallLog '[WhatIf] shortcut retarget dry-run complete (no shortcuts changed)'
         }
         else {
+            $resultRetarget = 'ok'
             Write-InstallLog "existing Blitz shortcuts retargeted (state: $StatePath)"
         }
     }
     catch {
+        $resultRetarget = 'failed'
+        $shortcutStepFailed = $true
         Write-InstallLog "WARNING: shortcut retarget failed: $($_.Exception.Message)"
     }
 
@@ -265,6 +330,7 @@ if (-not $SkipShortcuts) {
             }
         }
         catch {
+            $shortcutStepFailed = $true
             Write-InstallLog "WARNING: desktop shortcut failed: $($_.Exception.Message)"
         }
     }
@@ -278,8 +344,8 @@ if (-not $SkipShortcuts) {
             $launcher = Join-Path $Base 'launch_noads.ps1'
             $uninstallScript = Join-Path $Base 'uninstall.ps1'
             $diagnoseScript = Join-Path $Base 'diagnose_shortcut.ps1'
-            $blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
-            $blitzDir = Split-Path -Parent $blitzExe
+            $blitzExe = $blitzExeResolved
+            $blitzDir = $blitzDirResolved
 
             $links = @(
                 @{
@@ -332,14 +398,26 @@ if (-not $SkipShortcuts) {
             }
         }
         catch {
+            $shortcutStepFailed = $true
             Write-InstallLog "WARNING: Start Menu shortcuts failed: $($_.Exception.Message)"
         }
     }
     else {
         Write-InstallLog 'Start Menu shortcuts skipped (-SkipStartMenuShortcuts)'
     }
+    if ($shortcutStepFailed) {
+        $resultShortcuts = 'failed'
+    }
+    elseif ($WhatIf) {
+        $resultShortcuts = 'skipped'
+    }
+    else {
+        $resultShortcuts = 'ok'
+    }
 }
 else {
+    $resultShortcuts = 'skipped'
+    $resultRetarget = 'skipped'
     Write-InstallLog 'shortcut wiring skipped (-SkipShortcuts)'
 }
 
@@ -363,6 +441,7 @@ if (-not $SkipUninstallRegister) {
             $uninstallScript + '"'
 
         if ($WhatIf) {
+            $resultUninstallRegistration = 'skipped'
             Write-InstallLog "[WhatIf] would register uninstall entry: $UninstallKeyPath (version $version)"
         }
         else {
@@ -372,10 +451,12 @@ if (-not $SkipUninstallRegister) {
             Set-ItemProperty -Path $UninstallKeyPath -Name Publisher -Value 'supposedtobescruz'
             Set-ItemProperty -Path $UninstallKeyPath -Name InstallLocation -Value $appRoot
             Set-ItemProperty -Path $UninstallKeyPath -Name UninstallString -Value $uninstallString
+            $resultUninstallRegistration = 'ok'
             Write-InstallLog "uninstall entry registered: $UninstallKeyPath (version $version)"
         }
     }
     catch {
+        $resultUninstallRegistration = 'failed'
         Write-InstallLog "WARNING: uninstall registration failed: $($_.Exception.Message)"
     }
 }
@@ -418,12 +499,7 @@ catch {
 # every launch path (shortcut, autostart, updater relaunch) is intercepted
 # before the real process starts. It lives under the app root, not the Blitz
 # install directory, because the NSIS updater replaces that directory wholesale.
-$blitzDir = if ([string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
-    Join-Path $env:LOCALAPPDATA 'Programs\Blitz'
-}
-else {
-    $BlitzInstallDir
-}
+$blitzDir = $blitzDirResolved
 $wrapperDir = Join-Path $appRoot 'wrapper'
 $wrapperExe = Join-Path $wrapperDir 'BlitzNoAdsWrapper.exe'
 $ifeoRegistered = 0
@@ -431,9 +507,15 @@ $ifeoSkipped = 0
 $ifeoWouldRegister = 0
 
 if ($SkipIfeo) {
+    $resultIfeo = 'skipped'
     Write-InstallLog 'IFEO registration skipped (-SkipIfeo)'
 }
+elseif (-not $blitzFound) {
+    $resultIfeo = 'skipped'
+    Write-InstallLog "IFEO wrapper config and registration skipped: Blitz not found at $blitzExeResolved"
+}
 elseif (-not (Test-Path -LiteralPath $wrapperExe)) {
+    $resultIfeo = 'failed'
     Write-InstallLog "WARNING: IFEO registration skipped: wrapper missing at $wrapperExe"
 }
 else {
@@ -485,6 +567,7 @@ else {
         }
     }
     catch {
+        $wrapperConfigFailed = $true
         Write-InstallLog "WARNING: IFEO wrapper config failed: $($_.Exception.Message)"
     }
 
@@ -530,15 +613,53 @@ else {
     }
 
     if ($WhatIf) {
+        if ($ifeoWouldRegister -gt 0 -and $ifeoSkipped -eq 0 -and -not $wrapperConfigFailed) {
+            $resultIfeo = 'ok'
+        }
+        else {
+            $resultIfeo = 'failed'
+        }
         Write-InstallLog "[WhatIf] IFEO summary: $ifeoWouldRegister would register, $ifeoSkipped skipped"
     }
     else {
+        if ($ifeoRegistered -gt 0 -and $ifeoSkipped -eq 0 -and -not $wrapperConfigFailed) {
+            $resultIfeo = 'ok'
+        }
+        else {
+            $resultIfeo = 'failed'
+        }
         Write-InstallLog "IFEO summary: $ifeoRegistered registered, $ifeoSkipped skipped"
     }
 }
 
+# --- step results ------------------------------------------------------------
+# Setup reads this file after the run so the GUI/console can report partial
+# success honestly instead of claiming every step worked. Best effort only:
+# the exit code stays 0 either way to protect the updater flow.
+if (-not $WhatIf) {
+    $installResult = [ordered]@{
+        pac                   = $resultPac
+        shortcuts             = $resultShortcuts
+        ifeo                  = $resultIfeo
+        uninstallRegistration = $resultUninstallRegistration
+        retarget              = $resultRetarget
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+        $installResultPath = Join-Path $BuildDir 'install-result.json'
+        [System.IO.File]::WriteAllText(
+            $installResultPath,
+            ($installResult | ConvertTo-Json -Compress),
+            (New-Object System.Text.UTF8Encoding($false)))
+        Write-InstallLog "install result: $installResultPath"
+    }
+    catch {
+        Write-InstallLog "WARNING: could not write install result: $($_.Exception.Message)"
+    }
+}
+
 # --- summary -----------------------------------------------------------------
-$blitzExe = Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'
+$blitzExe = $blitzExeResolved
 Write-InstallLog "install directory: $appRoot"
 Write-InstallLog "wiring state: $StatePath"
 if ($python) {
@@ -547,7 +668,7 @@ if ($python) {
 else {
     Write-InstallLog 'python: missing (PAC regeneration will use make_pac.ps1)'
 }
-if (Test-Path -LiteralPath $blitzExe) {
+if ($blitzFound) {
     Write-InstallLog "Blitz: $blitzExe"
 }
 else {

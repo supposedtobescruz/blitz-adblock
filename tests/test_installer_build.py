@@ -313,6 +313,12 @@ class InstallerBuildTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(app_dir, "scripts", "install.ps1")))
             with open(os.path.join(app_dir, "version.txt"), encoding="utf-8-sig") as fh:
                 self.assertEqual(fh.read().strip(), _project_version())
+            with open(
+                os.path.join(app_dir, "build", "install-result.json"), encoding="utf-8"
+            ) as fh:
+                install_result = json.load(fh)
+            self.assertEqual(install_result["pac"], "ok")
+            self.assertEqual(install_result["ifeo"], "skipped")
             parent = os.path.dirname(app_dir)
             leftovers = [n for n in os.listdir(parent) if n.startswith(".blitznoads-")]
             self.assertEqual(leftovers, [])
@@ -537,6 +543,96 @@ class InstallerBuildTests(unittest.TestCase):
             finally:
                 _remove_test_keys(env)
 
+    def test_clean_uninstall_failure_keeps_app_tree_and_state(self):
+        # A corrupt wiring-state.json makes the hash-verified uninstall.ps1
+        # exit nonzero. Clean must record that as a failure, exit 1, and keep
+        # the app tree + state file for a retry instead of deleting them.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_exe = self._build_clean_exe(tmp)
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            env.pop("BLITZ_NOADS_CACHE_WIPE", None)
+            try:
+                app_dir = _prepare_installed_scripts(install_root)
+                build_dir = os.path.join(app_dir, "build")
+                os.makedirs(build_dir)
+                state_path = os.path.join(build_dir, "wiring-state.json")
+                with open(state_path, "w", encoding="utf-8") as fh:
+                    fh.write("not json {")
+                with open(os.path.join(paths["blitz"], "BlitzReal.exe"), "wb"):
+                    pass
+                run = _run(
+                    [clean_exe, "--silent"],
+                    timeout=180,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode, 1, output)
+                self.assertIn("uninstall.ps1", output)
+                self.assertIn("summary: 1 failure", output)
+                self.assertTrue(
+                    os.path.isdir(app_dir),
+                    "failed uninstall must keep the app tree",
+                )
+                self.assertTrue(
+                    os.path.isfile(os.path.join(app_dir, "scripts", "uninstall.ps1"))
+                )
+                self.assertTrue(os.path.isfile(state_path), "wiring state deleted")
+                with open(state_path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "not json {")
+            finally:
+                _remove_test_keys(env)
+
+    def test_setup_failed_upgrade_restores_previous_tree(self):
+        # Rollback: the backup of a previous install is deleted only after
+        # install.ps1 succeeds. A tampered second run (hash check rejects the
+        # scripts before spawn) must restore the previous tree untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "installer")
+            build = _build(out_dir, "-NoManifest")
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % _project_version())
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            app_dir = os.path.join(install_root, "BlitzNoAds", "app")
+            try:
+                first = _run(
+                    [exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL
+                )
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+                tampered_env = dict(env)
+                tampered_env["BLITZ_NOADS_TEST_TAMPER_SCRIPT"] = os.path.join(
+                    "scripts", "install.ps1"
+                )
+                second = _run(
+                    [exe, "--silent"],
+                    timeout=300,
+                    env=tampered_env,
+                    stdin=subprocess.DEVNULL,
+                )
+                output = second.stdout + second.stderr
+                self.assertNotEqual(second.returncode, 0, output)
+                self.assertIn("extracted script integrity check failed", output)
+                with open(
+                    os.path.join(app_dir, "scripts", "install.ps1"), encoding="utf-8"
+                ) as fh:
+                    self.assertNotIn("# tampered", fh.read())
+                with open(
+                    os.path.join(app_dir, "version.txt"), encoding="utf-8-sig"
+                ) as fh:
+                    self.assertEqual(fh.read().strip(), _project_version())
+                parent = os.path.dirname(app_dir)
+                leftovers = [
+                    n for n in os.listdir(parent) if n.startswith(".blitznoads-backup-")
+                ]
+                self.assertEqual(leftovers, [])
+            finally:
+                _remove_test_keys(env)
+
     def _assert_exe_metadata(self, expected_products):
         version = _project_version()
         four_part = _four_part_version(version)
@@ -612,6 +708,52 @@ class InstallerBuildTests(unittest.TestCase):
             numeric_output = numeric.stdout + numeric.stderr
             self.assertNotEqual(numeric.returncode, 0, numeric_output)
             self.assertIn("Invalid version", numeric_output)
+
+
+class InstallerSourceContractTests(unittest.TestCase):
+    """Lightweight source contracts for GUI safety wiring that cannot be
+    driven headlessly here (cancellation, single-instance, profile warning).
+    The runtime paths are covered by the exe tests above."""
+
+    def _read(self, rel):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_single_instance_and_cancellation_contracts(self):
+        setup = self._read(os.path.join("installer", "BlitzNoAdsSetup.cs"))
+        clean = self._read(os.path.join("installer", "BlitzNoAdsClean.cs"))
+        for text, name in ((setup, "Setup"), (clean, "Clean")):
+            self.assertIn(r"Global\BlitzNoAds.Installer", text, name)
+            self.assertIn("AbandonedMutexException", text, name)
+            self.assertIn("WorkerSupportsCancellation = true", text, name)
+            self.assertIn("CancelAsync()", text, name)
+            self.assertIn("600000", text, name)  # 10 minute overall timeout
+            self.assertIn("GetProfileMismatchWarning", text, name)
+            self.assertIn("GetExplorerOwnerLeaf", text, name)
+        self.assertIn('AccessibleName = "Installation log"', setup)
+        self.assertIn('AccessibleName = "Cleanup log"', clean)
+        self.assertIn('AccessibleName = "Installation progress"', setup)
+        self.assertIn('AccessibleName = "Cleanup progress"', clean)
+        self.assertIn("AcceptButton", setup)
+        self.assertIn("AcceptButton", clean)
+        # Dead 2-arg overload must stay gone; only the 3-arg spawn remains.
+        self.assertNotIn(
+            "RunUninstall(string scriptPath, string workingDirectory)\n",
+            clean,
+        )
+
+    def test_setup_partial_success_contracts(self):
+        setup = self._read(os.path.join("installer", "BlitzNoAdsSetup.cs"))
+        self.assertIn("install-result.json", setup)
+        self.assertIn("Installed with warnings", setup)
+        self.assertIn("RollbackExtractedPayload", setup)
+        self.assertIn("CommitExtractedPayload", setup)
+        self.assertNotIn("including after Blitz updates.\r\n", setup)
+        install = self._read(os.path.join("scripts", "install.ps1"))
+        self.assertIn("Blitz not found at", install)
+        self.assertIn("update protection skipped", install)
+        self.assertIn("install-result.json", install)
+        self.assertIn("Resolve-BlitzInstallDir", install)
 
 
 if __name__ == "__main__":

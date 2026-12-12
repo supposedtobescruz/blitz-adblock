@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -172,6 +173,9 @@ class WiringUninstallTests(unittest.TestCase):
             "HKCU:\\Software\\BlitzNoAdsTestIfeo" + uuid.uuid4().hex,
             "-BlitzInstallDir",
             os.path.join(tmp, "Blitz"),
+            "-UninstallKeyPath",
+            "HKCU:\\Software\\BlitzNoAdsTestUninstall" + uuid.uuid4().hex,
+            "-SkipAppTreeRemoval",
         ]
 
     def test_shortcut_round_trip(self):
@@ -371,6 +375,108 @@ class WiringUninstallTests(unittest.TestCase):
                 "failure",
                 (result.stdout + result.stderr).lower(),
             )
+
+    def test_uninstall_removes_registration_and_app_tree(self):
+        # Registered uninstaller completeness: its own HKCU key is removed and
+        # the app tree (everything except the running script, then the rest
+        # via a detached helper) is gone. A rerun from a surviving copy is a
+        # safe no-op.
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = os.path.join(tmp, "sandbox-app")
+            sandbox_scripts = os.path.join(sandbox, "scripts")
+            os.makedirs(sandbox_scripts)
+            shutil.copy2(UNINSTALL, os.path.join(sandbox_scripts, "uninstall.ps1"))
+            shutil.copy2(
+                os.path.join(SCRIPTS, "wiring_state.ps1"),
+                os.path.join(sandbox_scripts, "wiring_state.ps1"),
+            )
+            build_dir = os.path.join(sandbox, "build")
+            os.makedirs(build_dir)
+            state_path = os.path.join(build_dir, "wiring-state.json")
+            _write_state(state_path, [], [])
+
+            key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            setup_script = "\n".join(
+                [
+                    "New-Item -Path %s -Force | Out-Null" % _quote(key),
+                    "New-ItemProperty -Path %s -Name DisplayName -Value 'Blitz NoAds' "
+                    "-PropertyType String -Force | Out-Null" % _quote(key),
+                    "New-ItemProperty -Path %s -Name UninstallString -Value %s "
+                    "-PropertyType String -Force | Out-Null"
+                    % (
+                        _quote(key),
+                        _quote(
+                            '"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"'
+                            ' -File "' + os.path.join(sandbox_scripts, "uninstall.ps1") + '"'
+                        ),
+                    ),
+                ]
+            )
+            self.assertEqual(_ps(setup_script).returncode, 0)
+
+            args = [
+                "-Base",
+                sandbox_scripts,
+                "-StatePath",
+                state_path,
+                "-LauncherShortcutName",
+                self._unique_launcher_name(),
+                "-StartMenuDir",
+                os.path.join(tmp, "startmenu-never-created"),
+                "-IfeoRootPath",
+                "HKCU:\\Software\\BlitzNoAdsTestIfeo" + uuid.uuid4().hex,
+                "-BlitzInstallDir",
+                os.path.join(tmp, "Blitz"),
+                "-UninstallKeyPath",
+                key,
+            ]
+
+            # Keep a copy outside the tree for the rerun check below.
+            rerun_dir = os.path.join(tmp, "rerun")
+            os.makedirs(rerun_dir)
+            shutil.copy2(UNINSTALL, os.path.join(rerun_dir, "uninstall.ps1"))
+            shutil.copy2(
+                os.path.join(SCRIPTS, "wiring_state.ps1"),
+                os.path.join(rerun_dir, "wiring_state.ps1"),
+            )
+
+            try:
+                dry = _ps_script(
+                    os.path.join(sandbox_scripts, "uninstall.ps1"),
+                    args + ["-DryRun"],
+                )
+                self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                self.assertIn("would delete uninstall registry key", dry.stdout)
+                self.assertIn("would schedule app tree removal", dry.stdout)
+                self.assertTrue(os.path.isdir(sandbox))
+                probe = _ps("Test-Path -LiteralPath %s" % _quote(key))
+                self.assertIn("True", probe.stdout)
+
+                real = _ps_script(
+                    os.path.join(sandbox_scripts, "uninstall.ps1"), args
+                )
+                self.assertEqual(real.returncode, 0, real.stdout + real.stderr)
+                self.assertIn("deleted uninstall registry key", real.stdout)
+
+                probe = _ps("Test-Path -LiteralPath %s" % _quote(key))
+                self.assertNotIn("True", probe.stdout)
+
+                deadline = time.time() + 15
+                while time.time() < deadline and os.path.exists(sandbox):
+                    time.sleep(0.25)
+                self.assertFalse(
+                    os.path.exists(sandbox),
+                    "app tree still present after uninstall: %s" % real.stdout,
+                )
+
+                rerun = _ps_script(os.path.join(rerun_dir, "uninstall.ps1"), args)
+                self.assertEqual(rerun.returncode, 0, rerun.stdout + rerun.stderr)
+                self.assertIn("nothing to restore", rerun.stdout.lower())
+            finally:
+                _ps(
+                    "Remove-Item -LiteralPath %s -Recurse -Force "
+                    "-ErrorAction SilentlyContinue" % _quote(key)
+                )
 
 
 if __name__ == "__main__":

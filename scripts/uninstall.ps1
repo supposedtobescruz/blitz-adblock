@@ -21,7 +21,10 @@ param(
     [string]$LauncherShortcutName = 'Blitz (no ads)',
     [string]$StartMenuDir = '',
     [string]$IfeoRootPath = '',
-    [string]$BlitzInstallDir = ''
+    [string]$BlitzInstallDir = '',
+    [string]$UninstallKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds',
+    [string]$AppDir = '',
+    [switch]$SkipAppTreeRemoval
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,6 +45,158 @@ function Test-LauncherShortcutWiring {
     if ($TargetPath -notlike '*powershell*') { return $false }
     if ($Arguments -notlike '*launch_noads.ps1*') { return $false }
     return $true
+}
+
+function Remove-TreeExceptFile {
+    param(
+        [string]$TreePath,
+        [string]$KeepFile
+    )
+    $keepFull = ''
+    if (-not [string]::IsNullOrWhiteSpace($KeepFile)) {
+        $keepFull = [System.IO.Path]::GetFullPath($KeepFile)
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $TreePath -Force -ErrorAction Stop)) {
+        $itemFull = [System.IO.Path]::GetFullPath($item.FullName)
+        if ($item.PSIsContainer) {
+            if (-not [string]::IsNullOrEmpty($keepFull) -and
+                $keepFull.StartsWith($itemFull.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-TreeExceptFile -TreePath $item.FullName -KeepFile $keepFull
+                $remaining = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
+                if ($remaining.Count -eq 0) {
+                    Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+                }
+            }
+            else {
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+            }
+        }
+        elseif ($itemFull -ne $keepFull) {
+            Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+        }
+    }
+}
+
+function Invoke-UninstallSelfCleanup {
+    param(
+        [string]$UninstallKeyPath,
+        [string]$AppDir = '',
+        [string]$Base = '',
+        [switch]$DryRun,
+        [switch]$SkipAppTreeRemoval,
+        [string]$RunningScript = ''
+    )
+    # Removes this tool's own HKCU uninstall registration and (unless skipped)
+    # the app tree. Only runs when every restore step succeeded: on failure the
+    # registration and tree stay in place so the caller can retry. Clean passes
+    # -SkipAppTreeRemoval because it deletes the tree itself, synchronously and
+    # only after this script succeeded; the detached deletion here is for the
+    # registered Settings uninstaller, which has no such caller.
+    if ($failures -gt 0) {
+        Write-Host "uninstall registration and app tree kept (restore reported $failures failure(s))"
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $UninstallKeyPath)) {
+        Write-Host "uninstall registry key not present: $UninstallKeyPath"
+    }
+    elseif ($DryRun) {
+        Write-Host "would delete uninstall registry key: $UninstallKeyPath"
+    }
+    else {
+        try {
+            $ownerString = ''
+            try {
+                $ownerString = [string](Get-ItemProperty -LiteralPath $UninstallKeyPath -Name UninstallString -ErrorAction Stop).UninstallString
+            }
+            catch {
+                $ownerString = ''
+            }
+            if (-not [string]::IsNullOrEmpty($ownerString) -and
+                $ownerString -notlike '*uninstall.ps1*' -and
+                $ownerString -notlike '*BlitzNoAds*') {
+                Write-Warning "uninstall registry key belongs to another tool; left alone: $UninstallKeyPath ($ownerString)"
+            }
+            else {
+                Remove-Item -LiteralPath $UninstallKeyPath -Recurse -Force -ErrorAction Stop
+                Write-Host "deleted uninstall registry key: $UninstallKeyPath"
+            }
+        }
+        catch {
+            Write-Warning "could not delete uninstall registry key $($UninstallKeyPath): $($_.Exception.Message)"
+            $script:failures++
+        }
+    }
+
+    $treePath = $AppDir
+    if ([string]::IsNullOrWhiteSpace($treePath)) {
+        $treePath = Split-Path -Parent $Base
+    }
+    if ([string]::IsNullOrWhiteSpace($treePath)) { return }
+    $treePath = [System.IO.Path]::GetFullPath($treePath)
+    if ($DryRun) {
+        Write-Host "would schedule app tree removal: $treePath"
+        return
+    }
+    if ($SkipAppTreeRemoval) {
+        Write-Host "app tree removal skipped (-SkipAppTreeRemoval): $treePath"
+        return
+    }
+    if ($treePath -eq [System.IO.Path]::GetPathRoot($treePath)) {
+        Write-Warning "refusing to delete filesystem root as app tree: $treePath"
+        return
+    }
+    # A source checkout also has scripts\uninstall.ps1; never delete a tree
+    # that looks like one. Installed payloads have no .git entry.
+    if (Test-Path -LiteralPath (Join-Path $treePath '.git')) {
+        Write-Warning "refusing to delete app tree that looks like a source checkout: $treePath"
+        return
+    }
+    $runningScript = $RunningScript
+    if ([string]::IsNullOrWhiteSpace($runningScript)) {
+        $runningScript = $PSCommandPath
+    }
+    if ([string]::IsNullOrWhiteSpace($runningScript)) {
+        $runningScript = $MyInvocation.MyCommand.Path
+    }
+    $runningFull = ''
+    if (-not [string]::IsNullOrWhiteSpace($runningScript)) {
+        $runningFull = [System.IO.Path]::GetFullPath($runningScript)
+    }
+    if ([string]::IsNullOrEmpty($runningFull) -or
+        -not $runningFull.StartsWith($treePath.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warning "running script is not inside the app tree; app tree kept: $treePath"
+        return
+    }
+
+    try {
+        Remove-TreeExceptFile -TreePath $treePath -KeepFile $runningFull
+    }
+    catch {
+        Write-Warning "could not delete app tree contents $($treePath): $($_.Exception.Message)"
+        $script:failures++
+        return
+    }
+
+    try {
+        $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $escapedTree = $treePath.Replace("'", "''")
+        $parentTree = Split-Path -Parent $treePath
+        $escapedParent = $parentTree.Replace("'", "''")
+        $cleanupCommand = "Start-Sleep -Seconds 2; " +
+            "Remove-Item -LiteralPath '$escapedTree' -Recurse -Force -ErrorAction SilentlyContinue; " +
+            "if (Test-Path -LiteralPath '$escapedParent') { " +
+            "if (@(Get-ChildItem -LiteralPath '$escapedParent' -Force -ErrorAction SilentlyContinue).Count -eq 0) { " +
+            "Remove-Item -LiteralPath '$escapedParent' -Force -ErrorAction SilentlyContinue } }"
+        Start-Process -FilePath $powershellExe -WindowStyle Hidden `
+            -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'RemoteSigned', '-Command', $cleanupCommand) `
+            -ErrorAction Stop | Out-Null
+        Write-Host "scheduled app tree removal: $treePath"
+    }
+    catch {
+        Write-Warning "could not schedule app tree removal $($treePath): $($_.Exception.Message)"
+        $script:failures++
+    }
 }
 
 $hostsPath = Join-Path $env:windir 'System32\drivers\etc\hosts'
@@ -221,6 +376,7 @@ foreach ($name in @('BlitzReal.exe', 'BlitzReal_wer.dll')) {
 
 if (-not (Test-Path -LiteralPath $StatePath)) {
     Write-Host 'nothing to restore'
+    Invoke-UninstallSelfCleanup -UninstallKeyPath $UninstallKeyPath -AppDir $AppDir -Base $Base -DryRun:$DryRun -SkipAppTreeRemoval:$SkipAppTreeRemoval -RunningScript $PSCommandPath
     if ($failures -gt 0) { exit 1 }
     exit 0
 }
@@ -307,6 +463,8 @@ if (-not $DryRun -and $failures -eq 0) {
         $failures++
     }
 }
+
+Invoke-UninstallSelfCleanup -UninstallKeyPath $UninstallKeyPath -AppDir $AppDir -Base $Base -DryRun:$DryRun -SkipAppTreeRemoval:$SkipAppTreeRemoval -RunningScript $PSCommandPath
 
 Write-Host "done: $restored item(s) restored, $failures failure(s)"
 if ($failures -gt 0) { exit 1 }

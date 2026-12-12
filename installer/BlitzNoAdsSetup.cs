@@ -20,6 +20,8 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Blitz NoAds Setup")]
@@ -37,6 +39,191 @@ namespace BlitzNoAds
         // be used here: this file declares its own assembly attributes).
         internal const string Version = "0.1.2";
 
+        // Child process currently spawned by RunInstaller, tracked so the GUI
+        // cancel path can kill it. Null outside a spawn.
+        internal static Process ActiveProcess;
+
+        private static Mutex _instanceMutex;
+
+        // Cross-process guard shared with Clean (same mutex name): only one
+        // installer at a time may mutate shortcuts/registry/app tree. An
+        // abandoned mutex (previous owner died) counts as acquired.
+        internal static bool TryAcquireSingleInstance()
+        {
+            try
+            {
+                _instanceMutex = new Mutex(false, @"Global\BlitzNoAds.Installer");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                try { _instanceMutex = new Mutex(false, @"BlitzNoAds.Installer"); }
+                catch { _instanceMutex = null; return true; }
+            }
+            catch { _instanceMutex = null; return true; }
+            try
+            {
+                return _instanceMutex.WaitOne(TimeSpan.Zero, false);
+            }
+            catch (AbandonedMutexException)
+            {
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        internal static void KillProcessTree(Process process)
+        {
+            if (process == null) { return; }
+            try
+            {
+                if (!process.HasExited)
+                {
+                    try
+                    {
+                        ProcessStartInfo killInfo = new ProcessStartInfo();
+                        killInfo.FileName = "taskkill.exe";
+                        killInfo.Arguments = "/T /F /PID " + process.Id;
+                        killInfo.UseShellExecute = false;
+                        killInfo.CreateNoWindow = true;
+                        using (Process killer = Process.Start(killInfo))
+                        {
+                            if (killer != null) { killer.WaitForExit(3000); }
+                        }
+                    }
+                    catch { }
+                    try { if (!process.HasExited) { process.Kill(); } }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // Best-effort UAC profile check: the elevated token's profile folder
+        // leaf vs the interactive desktop (explorer.exe) owner leaf. Returns a
+        // warning only when both are known and differ; any failure is silent.
+        internal static string GetProfileMismatchWarning()
+        {
+            try
+            {
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrWhiteSpace(profile)) { return null; }
+                string profileLeaf = Path.GetFileName(profile.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                string ownerLeaf = GetExplorerOwnerLeaf();
+                if (string.IsNullOrWhiteSpace(profileLeaf) || string.IsNullOrWhiteSpace(ownerLeaf)) { return null; }
+                if (string.Equals(profileLeaf, ownerLeaf, StringComparison.OrdinalIgnoreCase)) { return null; }
+                return "WARNING: this installer is running under a different user profile than the desktop. Shortcuts and settings may be created for the other account.";
+            }
+            catch { return null; }
+        }
+
+        private static string GetExplorerOwnerLeaf()
+        {
+            try
+            {
+                string powershell = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    "WindowsPowerShell\\v1.0\\powershell.exe");
+                if (!File.Exists(powershell)) { powershell = "powershell.exe"; }
+                ProcessStartInfo info = new ProcessStartInfo();
+                info.FileName = powershell;
+                info.Arguments = "-NoProfile -NonInteractive -Command \"$p = Get-CimInstance Win32_Process -Filter \\\"Name='explorer.exe'\\\" | Select-Object -First 1; if ($p) { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; Write-Output $o.User }\"";
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardOutput = true;
+                info.RedirectStandardError = true;
+                using (Process process = Process.Start(info))
+                {
+                    if (process == null) { return null; }
+                    string output = process.StandardOutput.ReadToEnd();
+                    if (!process.WaitForExit(3000))
+                    {
+                        try { process.Kill(); } catch { }
+                        return null;
+                    }
+                    if (string.IsNullOrWhiteSpace(output)) { return null; }
+                    string owner = output.Trim().Split(new char[] { '\r', '\n' })[0].Trim();
+                    int slash = owner.LastIndexOf('\\');
+                    if (slash >= 0 && slash + 1 < owner.Length) { owner = owner.Substring(slash + 1); }
+                    return string.IsNullOrWhiteSpace(owner) ? null : owner;
+                }
+            }
+            catch { return null; }
+        }
+
+        internal sealed class InstallResultInfo
+        {
+            public bool Found;
+            public string Pac;
+            public string Shortcuts;
+            public string Ifeo;
+            public string UninstallRegistration;
+            public string Retarget;
+        }
+
+        internal static InstallResultInfo ReadInstallResult(string installDir)
+        {
+            InstallResultInfo result = new InstallResultInfo();
+            try
+            {
+                string path = Path.Combine(Path.Combine(installDir, "build"), "install-result.json");
+                if (!File.Exists(path)) { return result; }
+                string text = File.ReadAllText(path);
+                result.Pac = ReadResultField(text, "pac");
+                result.Shortcuts = ReadResultField(text, "shortcuts");
+                result.Ifeo = ReadResultField(text, "ifeo");
+                result.UninstallRegistration = ReadResultField(text, "uninstallRegistration");
+                result.Retarget = ReadResultField(text, "retarget");
+                result.Found = result.Pac != null || result.Shortcuts != null || result.Ifeo != null ||
+                    result.UninstallRegistration != null || result.Retarget != null;
+            }
+            catch { }
+            return result;
+        }
+
+        private static string ReadResultField(string text, string field)
+        {
+            try
+            {
+                Match match = Regex.Match(text, "\"" + field + "\"\\s*:\\s*\"([^\"]*)\"", RegexOptions.IgnoreCase);
+                return match.Success ? match.Groups[1].Value : null;
+            }
+            catch { return null; }
+        }
+
+        // One summary line per install.ps1 step; failed/skipped steps are
+        // called out as warnings so nobody overstates what succeeded.
+        internal static List<string> BuildInstallResultSummaryLines(InstallResultInfo result)
+        {
+            List<string> lines = new List<string>();
+            if (result == null || !result.Found)
+            {
+                lines.Add("[setup] WARNING: install step details unavailable (install-result.json missing)");
+                return lines;
+            }
+            AddResultLine(lines, "pac", result.Pac);
+            AddResultLine(lines, "shortcuts", result.Shortcuts);
+            AddResultLine(lines, "retarget", result.Retarget);
+            AddResultLine(lines, "uninstallRegistration", result.UninstallRegistration);
+            AddResultLine(lines, "ifeo", result.Ifeo);
+            return lines;
+        }
+
+        private static void AddResultLine(List<string> lines, string step, string value)
+        {
+            string state = string.IsNullOrWhiteSpace(value) ? "unknown" : value.Trim().ToLowerInvariant();
+            if (state == "ok")
+            {
+                lines.Add("[setup] step " + step + ": ok");
+            }
+            else
+            {
+                lines.Add("[setup] WARNING: step " + step + ": " + state);
+            }
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -48,6 +235,20 @@ namespace BlitzNoAds
                 if (string.Equals(args[i], "--dry-run", StringComparison.OrdinalIgnoreCase)) { dryRun = true; }
                 else if (string.Equals(args[i], "--silent", StringComparison.OrdinalIgnoreCase)) { silent = true; }
                 else if (string.Equals(args[i], "--no-gui", StringComparison.OrdinalIgnoreCase)) { noGui = true; }
+            }
+
+            if (!dryRun && !TryAcquireSingleInstance())
+            {
+                string message = "Another Blitz NoAds installer is already running.";
+                if (!silent && !noGui && Environment.UserInteractive)
+                {
+                    MessageBox.Show(message, "Blitz NoAds Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    Console.Error.WriteLine("error: " + message);
+                }
+                return 1;
             }
 
             try
@@ -103,6 +304,11 @@ namespace BlitzNoAds
 
         private static int Run(bool dryRun, bool silent, bool noGui)
         {
+            string profileWarning = GetProfileMismatchWarning();
+            if (!string.IsNullOrEmpty(profileWarning))
+            {
+                Console.WriteLine(profileWarning);
+            }
             string installDir = GetInstallDir();
 
             Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("PayloadZip");
@@ -123,7 +329,7 @@ namespace BlitzNoAds
                     return 0;
                 }
 
-                ExtractPayload(payload, installDir, null);
+                string backupPath = ExtractPayload(payload, installDir, null);
                 Console.WriteLine("payload extracted to " + installDir);
 
                 string buildDir = Path.Combine(installDir, "build");
@@ -147,7 +353,7 @@ namespace BlitzNoAds
                 // extracted script against the embedded payload manifest before
                 // spawning powershell.exe, so the window no longer matters.
                 ApplyTestScriptTamper(installDir);
-                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null, silent);
+                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null, silent, backupPath);
                 if (exitCode != 0)
                 {
                     if (!silent && !noGui)
@@ -161,9 +367,19 @@ namespace BlitzNoAds
                     return 1;
                 }
 
+                foreach (string summaryLine in BuildInstallResultSummaryLines(ReadInstallResult(installDir)))
+                {
+                    Console.WriteLine(summaryLine);
+                }
+
                 if (!silent)
                 {
-                    WriteInstallerPrefs(installDir, createDesktopShortcut, true);
+                    string prefsError;
+                    WriteInstallerPrefs(installDir, createDesktopShortcut, true, out prefsError);
+                    if (!string.IsNullOrEmpty(prefsError))
+                    {
+                        Console.WriteLine("[setup] WARNING: could not write installer preferences: " + prefsError);
+                    }
                 }
 
                 if (silent)
@@ -452,7 +668,10 @@ namespace BlitzNoAds
             return Version;
         }
 
-        internal static void ExtractPayload(Stream payload, string installDir, Action<int> progress)
+        // Returns the backup path of the replaced previous tree (null on a
+        // fresh install). The caller owns the backup: it is deleted only after
+        // the installer script succeeds, and restored on failure.
+        internal static string ExtractPayload(Stream payload, string installDir, Action<int> progress)
         {
             string root = Path.GetFullPath(installDir);
             string parentDir = Path.GetDirectoryName(root);
@@ -467,6 +686,7 @@ namespace BlitzNoAds
             }
 
             bool swapped = false;
+            string backupResult = null;
             try
             {
                 using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
@@ -511,6 +731,7 @@ namespace BlitzNoAds
                         File.Copy(oldPrefs, Path.Combine(staging, ".installer-prefs.json"), true);
                     }
                     Directory.Move(installDir, backup);
+                    backupResult = backup;
                 }
                 try
                 {
@@ -525,10 +746,9 @@ namespace BlitzNoAds
                     }
                     throw;
                 }
-                if (hadExisting && Directory.Exists(backup))
-                {
-                    try { Directory.Delete(backup, true); } catch { }
-                }
+                // The backup is deliberately kept here: RunInstaller deletes
+                // it only after install.ps1 succeeds and restores it on
+                // failure, so a failed upgrade never loses the working tree.
             }
             finally
             {
@@ -537,22 +757,78 @@ namespace BlitzNoAds
                     try { Directory.Delete(staging, true); } catch { }
                 }
             }
+            return backupResult;
         }
 
-        internal static void WriteInstallerPrefs(string installDir, bool desktopShortcut, bool keepBlockingAfterUpdates)
+        internal static void CommitExtractedPayload(string backupPath, Action<string> onLine)
         {
+            if (string.IsNullOrEmpty(backupPath)) { return; }
+            try
+            {
+                if (Directory.Exists(backupPath))
+                {
+                    Directory.Delete(backupPath, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                string message = "[setup] WARNING: could not delete backup of previous install: " + ex.Message;
+                Console.WriteLine(message);
+                if (onLine != null) { try { onLine(message); } catch { } }
+            }
+        }
+
+        internal static void RollbackExtractedPayload(string installDir, string backupPath, Action<string> onLine)
+        {
+            if (string.IsNullOrEmpty(backupPath) || !Directory.Exists(backupPath))
+            {
+                return;
+            }
+            string message = "[setup] WARNING: install failed; restoring previous install from backup: " + backupPath;
+            Console.WriteLine(message);
+            if (onLine != null) { try { onLine(message); } catch { } }
+            try
+            {
+                if (Directory.Exists(installDir))
+                {
+                    Directory.Delete(installDir, true);
+                }
+                Directory.Move(backupPath, installDir);
+                string restored = "[setup] previous install restored: " + installDir;
+                Console.WriteLine(restored);
+                if (onLine != null) { try { onLine(restored); } catch { } }
+            }
+            catch (Exception ex)
+            {
+                string failed = "[setup] WARNING: rollback failed: " + ex.Message + " (backup kept at " + backupPath + ")";
+                Console.WriteLine(failed);
+                if (onLine != null) { try { onLine(failed); } catch { } }
+            }
+        }
+
+        internal static bool WriteInstallerPrefs(string installDir, bool desktopShortcut, bool keepBlockingAfterUpdates, out string error)
+        {
+            error = null;
             try
             {
                 string path = Path.Combine(installDir, ".installer-prefs.json");
                 string json = "{\"desktopShortcut\":" + (desktopShortcut ? "true" : "false") +
                     ",\"keepBlockingAfterUpdates\":" + (keepBlockingAfterUpdates ? "true" : "false") + "}";
                 File.WriteAllText(path, json, new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Console.WriteLine("[setup] WARNING: could not write installer preferences: " + ex.Message);
+                return false;
+            }
         }
 
-        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine, bool nonInteractive)
+        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine, bool nonInteractive, string backupPath)
         {
+            try
+            {
             VerifyExtractedScripts(installDir);
 
             string powershell = Path.Combine(
@@ -594,14 +870,44 @@ namespace BlitzNoAds
                 process.OutputDataReceived += handler;
                 process.ErrorDataReceived += handler;
                 process.Start();
+                ActiveProcess = process;
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
-                process.WaitForExit();
-                process.WaitForExit();
-                int exitCode = process.ExitCode;
+                int exitCode;
+                try
+                {
+                    // Poll in slices so a GUI cancel can kill the child; the
+                    // second parameterless wait flushes async output handlers.
+                    while (!process.WaitForExit(500))
+                    {
+                    }
+                    process.WaitForExit();
+                    exitCode = process.ExitCode;
+                }
+                finally
+                {
+                    if (object.ReferenceEquals(ActiveProcess, process))
+                    {
+                        ActiveProcess = null;
+                    }
+                }
                 lock (gate) { log.WriteLine("[setup] install.ps1 exit code " + exitCode); }
                 process.Dispose();
+                if (exitCode == 0)
+                {
+                    CommitExtractedPayload(backupPath, onLine);
+                }
+                else
+                {
+                    RollbackExtractedPayload(installDir, backupPath, onLine);
+                }
                 return exitCode;
+            }
+            }
+            catch
+            {
+                RollbackExtractedPayload(installDir, backupPath, onLine);
+                throw;
             }
         }
 
@@ -1018,24 +1324,71 @@ namespace BlitzNoAds
         private FluentButton _btnCancel;
         private FluentButton _btnDone;
         private FluentButton _btnError;
+        private FluentButton _btnProgressCancel;
+        private Label _doneHeading;
+        private Setup.InstallResultInfo _installResult;
         private FluentCheckBox _chkDesktop;
         private FluentCheckBox _chkIfeo;
         private FluentCheckBox _chkLaunch;
-        private Timer _marqueeTimer;
-        private Timer _fadeTimer;
+        private System.Windows.Forms.Timer _marqueeTimer;
+        private System.Windows.Forms.Timer _fadeTimer;
+        private System.Windows.Forms.Timer _timeoutTimer;
         private string _installScript;
         private bool _skipIfeo;
         private bool _completed;
+        private bool _cancelTimedOut;
         private Label _doneBody;
         private string _doneBaseText;
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!_completed && ExitCode == 0 && _optionsPanel != null && _optionsPanel.Visible)
+            // Closing mid-install: ask first, then cancel + kill the child and
+            // defer the close until the worker reports cancelled.
+            if (_worker != null && _worker.IsBusy)
+            {
+                DialogResult answer = MessageBox.Show(
+                    "Installation is still running. Cancel it?",
+                    "Blitz NoAds Setup",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                ExitCode = 1;
+                e.Cancel = true;
+                RequestWorkerCancel();
+                return;
+            }
+            // Abandoning before completion (options page, or mid-progress
+            // without a completed result) is a nonzero exit.
+            if (!_completed && ExitCode == 0)
             {
                 ExitCode = 1;
             }
             base.OnFormClosing(e);
+        }
+
+        private void RequestWorkerCancel()
+        {
+            try { _worker.CancelAsync(); }
+            catch { }
+            Setup.KillProcessTree(Setup.ActiveProcess);
+            if (_statusLabel != null) { _statusLabel.Text = "Cancelling..."; }
+        }
+
+        private void RequestCancelWithConfirm()
+        {
+            if (_worker == null || !_worker.IsBusy) { return; }
+            DialogResult answer = MessageBox.Show(
+                "Cancel installation?",
+                "Blitz NoAds Setup",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) { return; }
+            ExitCode = 1;
+            RequestWorkerCancel();
         }
 
         public int ExitCode { get; private set; }
@@ -1070,14 +1423,15 @@ namespace BlitzNoAds
 
             _worker = new BackgroundWorker();
             _worker.WorkerReportsProgress = true;
+            _worker.WorkerSupportsCancellation = true;
             _worker.DoWork += WorkerDoWork;
             _worker.ProgressChanged += WorkerProgressChanged;
             _worker.RunWorkerCompleted += WorkerCompleted;
 
-            _marqueeTimer = new Timer { Interval = 30 };
+            _marqueeTimer = new System.Windows.Forms.Timer { Interval = 30 };
             _marqueeTimer.Tick += delegate { if (_bar != null && _bar.MarqueeMode) { _bar.AdvanceMarquee(); } };
 
-            _fadeTimer = new Timer { Interval = 16 };
+            _fadeTimer = new System.Windows.Forms.Timer { Interval = 16 };
             _fadeTimer.Tick += delegate
             {
                 if (Opacity < 1.0)
@@ -1092,6 +1446,25 @@ namespace BlitzNoAds
 
             _btnInstall.Click += PrimaryOptionsClick;
             _btnCancel.Click += delegate { ExitCode = 1; Close(); };
+
+            _timeoutTimer = new System.Windows.Forms.Timer { Interval = 600000 };
+            _timeoutTimer.Tick += delegate
+            {
+                _timeoutTimer.Stop();
+                _cancelTimedOut = true;
+                if (_worker != null && _worker.IsBusy)
+                {
+                    ExitCode = 1;
+                    RequestWorkerCancel();
+                }
+            };
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            try { _btnInstall.Focus(); }
+            catch { }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1100,6 +1473,10 @@ namespace BlitzNoAds
             {
                 ExitCode = 1;
                 Close();
+            }
+            else if (e.KeyCode == Keys.Escape && _progressPanel.Visible)
+            {
+                RequestCancelWithConfirm();
             }
             base.OnKeyDown(e);
         }
@@ -1207,6 +1584,15 @@ namespace BlitzNoAds
             locCard.Controls.Add(locText);
             _optionsPanel.Controls.Add(locCard);
 
+            string profileWarning = Setup.GetProfileMismatchWarning();
+            if (!string.IsNullOrEmpty(profileWarning))
+            {
+                Label warning = MakeLabel(profileWarning, 9.5f, true, _pal.Danger);
+                warning.Location = new Point(x, 482);
+                warning.AutoSize = false; warning.Size = new Size(548, 26);
+                _optionsPanel.Controls.Add(warning);
+            }
+
             _btnInstall = new FluentButton { Palette = _pal, Primary = true, Text = "&Install", Location = new Point(452, 512) };
             _optionsPanel.Controls.Add(_btnInstall);
             _btnCancel = new FluentButton { Palette = _pal, Primary = false, Text = "&Cancel", Location = new Point(312, 512) };
@@ -1224,11 +1610,13 @@ namespace BlitzNoAds
             _progressPanel.Controls.Add(heading);
 
             _statusLabel = MakeLabel("Preparing…", 10.5f, false, _pal.TextSecondary);
+            _statusLabel.AccessibleName = "Installation status";
             _statusLabel.Location = new Point(x, 74);
             _statusLabel.AutoSize = false; _statusLabel.Size = new Size(548, 26);
             _progressPanel.Controls.Add(_statusLabel);
 
             _bar = new FluentProgressBar { Palette = _pal, Location = new Point(x, 112), Width = 548 };
+            _bar.AccessibleName = "Installation progress";
             _progressPanel.Controls.Add(_bar);
 
             CardPanel logCard = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(548, 330) };
@@ -1242,10 +1630,16 @@ namespace BlitzNoAds
                 ForeColor = _pal.TextSecondary,
                 Font = new Font("Consolas", 9f),
                 Location = new Point(12, 12),
-                Size = new Size(logCard.Width - 24, logCard.Height - 24)
+                Size = new Size(logCard.Width - 24, logCard.Height - 24),
+                AccessibleName = "Installation log"
             };
             logCard.Controls.Add(_logBox);
             _progressPanel.Controls.Add(logCard);
+
+            _btnProgressCancel = new FluentButton { Palette = _pal, Primary = false, Text = "&Cancel", Location = new Point(452, 512) };
+            _btnProgressCancel.AccessibleName = "Cancel installation";
+            _btnProgressCancel.Click += delegate { RequestCancelWithConfirm(); };
+            _progressPanel.Controls.Add(_btnProgressCancel);
             host.Controls.Add(_progressPanel);
         }
 
@@ -1257,9 +1651,10 @@ namespace BlitzNoAds
             _donePanel.Controls.Add(circle);
             Label heading = MakeLabel("You're all set", 20f, true, _pal.Text);
             heading.Location = new Point(x + 84, 52);
+            _doneHeading = heading;
             _donePanel.Controls.Add(heading);
             Label body = MakeLabel(
-                "Blitz NoAds was installed. Launch Blitz through the \"Blitz (no ads)\" shortcut or any of your existing Blitz icons — they now start with ad blocking applied, including after Blitz updates.\r\n\r\n" +
+                "Blitz NoAds was installed. Launch Blitz through the \"Blitz (no ads)\" shortcut or any of your existing Blitz icons.\r\n\r\n" +
                 _installDir,
                 10.5f, false, _pal.TextSecondary);
             body.Location = new Point(x, 128);
@@ -1301,6 +1696,26 @@ namespace BlitzNoAds
             _donePanel.Visible = panel == _donePanel;
             _errorPanel.Visible = panel == _errorPanel;
             if (panel == _progressPanel) { ControlBox = false; }
+            if (panel == _optionsPanel)
+            {
+                AcceptButton = _btnInstall;
+                CancelButton = _btnCancel;
+            }
+            else if (panel == _progressPanel)
+            {
+                AcceptButton = null;
+                CancelButton = _btnProgressCancel;
+            }
+            else if (panel == _donePanel)
+            {
+                AcceptButton = _btnDone;
+                CancelButton = null;
+            }
+            else if (panel == _errorPanel)
+            {
+                AcceptButton = _btnError;
+                CancelButton = null;
+            }
             if (fade)
             {
                 Opacity = 0.55;
@@ -1315,12 +1730,14 @@ namespace BlitzNoAds
 
         private void StartInstall()
         {
+            _cancelTimedOut = false;
             _skipIfeo = !_chkIfeo.Checked;
             bool skipDesktop = !_chkDesktop.Checked;
             _skipDesktopFlag = skipDesktop;
             ShowPage(_progressPanel, true);
             ControlBox = false;
             _marqueeTimer.Start();
+            _timeoutTimer.Start();
             _worker.RunWorkerAsync();
         }
 
@@ -1335,10 +1752,16 @@ namespace BlitzNoAds
             using (payload)
             {
                 worker.ReportProgress(0, "Extracting files…");
-                Setup.ExtractPayload(payload, installDir, delegate(int pct)
+                string backupPath = Setup.ExtractPayload(payload, installDir, delegate(int pct)
                 {
                     worker.ReportProgress(pct * 35 / 100, "Extracting files… " + pct + "%");
                 });
+                if (worker.CancellationPending)
+                {
+                    Setup.RollbackExtractedPayload(installDir, backupPath, null);
+                    e.Cancel = true;
+                    return;
+                }
 
                 string buildDir = Path.Combine(installDir, "build");
                 Directory.CreateDirectory(buildDir);
@@ -1355,7 +1778,12 @@ namespace BlitzNoAds
                     string trimmed = line.Trim();
                     if (trimmed.Length > 110) { trimmed = trimmed.Substring(0, 107) + "..."; }
                     worker.ReportProgress(-2, trimmed);
-                }, true);
+                }, true, backupPath);
+                if (worker.CancellationPending)
+                {
+                    e.Cancel = true;
+                    return;
+                }
                 e.Result = exitCode;
             }
         }
@@ -1384,8 +1812,18 @@ namespace BlitzNoAds
         private void WorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
         {
             _marqueeTimer.Stop();
+            _timeoutTimer.Stop();
             _bar.MarqueeMode = false;
             ControlBox = true;
+            if (e.Cancelled)
+            {
+                ExitCode = 1;
+                ShowError((_cancelTimedOut
+                    ? "Installation timed out after 10 minutes and was cancelled."
+                    : "Installation cancelled.") +
+                    "\r\n\r\nBlitz NoAds may be only partly installed. Run Setup again, or see the log:\r\n" + _logPath);
+                return;
+            }
             if (e.Error != null)
             {
                 ShowError("Something went wrong while installing:\r\n\r\n" + e.Error.Message + "\r\n\r\nSee log:\r\n" + _logPath);
@@ -1398,13 +1836,56 @@ namespace BlitzNoAds
                 return;
             }
             _bar.Value = 100;
-            Setup.WriteInstallerPrefs(_installDir, _chkDesktop.Checked, !_skipIfeo);
+            _installResult = Setup.ReadInstallResult(_installDir);
+            string prefsError;
+            bool prefsOk = Setup.WriteInstallerPrefs(_installDir, _chkDesktop.Checked, !_skipIfeo, out prefsError);
             _completed = true;
             if (_doneBody != null)
             {
-                _doneBody.Text = _doneBaseText + (_skipIfeo
-                    ? "\r\n\r\nNote: update protection (IFEO) was not enabled, so after a Blitz update ads may appear until you relaunch Blitz through the shortcut."
-                    : "");
+                StringBuilder text = new StringBuilder(_doneBaseText);
+                List<string> warnings = new List<string>();
+                bool ifeoOk = !_skipIfeo && _installResult != null && _installResult.Found &&
+                    string.Equals(_installResult.Ifeo, "ok", StringComparison.OrdinalIgnoreCase);
+                if (ifeoOk)
+                {
+                    text.Append("\r\n\r\nUpdate protection is enabled, including after Blitz updates.");
+                }
+                else
+                {
+                    text.Append("\r\n\r\nNote: update protection (IFEO) is not enabled, so after a Blitz update ads may appear until you relaunch Blitz through the shortcut.");
+                }
+                if (_installResult == null || !_installResult.Found)
+                {
+                    warnings.Add("install step details unavailable (install-result.json missing)");
+                }
+                else
+                {
+                    AddDoneWarning(warnings, "pac", _installResult.Pac);
+                    AddDoneWarning(warnings, "shortcuts", _installResult.Shortcuts);
+                    AddDoneWarning(warnings, "retarget", _installResult.Retarget);
+                    AddDoneWarning(warnings, "uninstallRegistration", _installResult.UninstallRegistration);
+                    AddDoneWarning(warnings, "ifeo", _installResult.Ifeo);
+                }
+                if (!prefsOk)
+                {
+                    string prefsLine = "[setup] WARNING: could not write installer preferences: " + prefsError;
+                    try { _logBox.AppendText(prefsLine + "\r\n"); } catch { }
+                    warnings.Add("installer preferences could not be saved");
+                }
+                if (warnings.Count > 0)
+                {
+                    text.Append("\r\n\r\nInstalled with warnings:\r\n");
+                    for (int i = 0; i < warnings.Count; i++)
+                    {
+                        text.Append("- ").Append(warnings[i]).Append("\r\n");
+                    }
+                    if (_doneHeading != null) { _doneHeading.Text = "Installed with warnings"; }
+                }
+                else if (_doneHeading != null)
+                {
+                    _doneHeading.Text = "You're all set";
+                }
+                _doneBody.Text = text.ToString();
             }
             _btnDone.Text = _chkLaunch.Checked ? "&Launch Blitz" : "&Finish";
             ExitCode = 0;
@@ -1412,12 +1893,28 @@ namespace BlitzNoAds
             _btnDone.Focus();
         }
 
+        private static void AddDoneWarning(List<string> warnings, string step, string value)
+        {
+            string state = string.IsNullOrWhiteSpace(value) ? "unknown" : value.Trim().ToLowerInvariant();
+            if (state != "ok")
+            {
+                warnings.Add(step + " step: " + state);
+            }
+        }
+
         private void PrimaryDoneClick(object sender, EventArgs e)
         {
             if (_chkLaunch.Checked)
             {
                 try { Setup.LaunchBlitz(_installScript); }
-                catch { }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(
+                        "Installation finished, but Blitz could not be launched:\n\n" + ex.Message,
+                        "Blitz NoAds Setup",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
             }
             Close();
         }

@@ -271,6 +271,19 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertIn("uninstall.ps1", values["UninstallString"])
                 self.assertIn("RemoteSigned", values["UninstallString"])
                 self.assertNotIn("Bypass", values["UninstallString"])
+
+                # Step results for Setup: every key present, worked steps ok.
+                result_path = os.path.join(build_dir, "install-result.json")
+                self.assertTrue(os.path.isfile(result_path), "install-result.json missing")
+                with open(result_path, encoding="utf-8") as fh:
+                    result = json.load(fh)
+                self.assertEqual(
+                    set(result),
+                    {"pac", "shortcuts", "ifeo", "uninstallRegistration", "retarget"},
+                )
+                self.assertEqual(result["pac"], "ok")
+                self.assertEqual(result["retarget"], "ok")
+                self.assertEqual(result["uninstallRegistration"], "ok")
             finally:
                 _remove_key(key)
 
@@ -461,6 +474,8 @@ class InstallScriptTests(unittest.TestCase):
             build_dir = os.path.join(tmp, "build")
             blitz_dir = os.path.join(tmp, "Blitz")
             os.makedirs(blitz_dir)
+            with open(os.path.join(blitz_dir, "Blitz.exe"), "wb"):
+                pass
             start_menu_dir = os.path.join(tmp, "startmenu", "BlitzNoAds")
             version_file = os.path.join(tmp, "version.txt")
             base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
@@ -504,6 +519,8 @@ class InstallScriptTests(unittest.TestCase):
                 )
 
                 # Uninstall removes only a BlitzNoAds-owned Debugger value.
+                # -SkipAppTreeRemoval + throwaway uninstall key keep this
+                # payload app (reused below) and the real registration intact.
                 uninstall = _ps_script(
                     UNINSTALL,
                     [
@@ -519,6 +536,9 @@ class InstallScriptTests(unittest.TestCase):
                         parent,
                         "-BlitzInstallDir",
                         blitz_dir,
+                        "-UninstallKeyPath",
+                        base_key + "Uninstall",
+                        "-SkipAppTreeRemoval",
                     ],
                     timeout=120,
                 )
@@ -603,6 +623,9 @@ class InstallScriptTests(unittest.TestCase):
                     "BlitzNoAdsTest-" + uuid.uuid4().hex,
                     "-IfeoRootPath",
                     os.path.join(tmp, "ifeo-sim"),
+                    "-UninstallKeyPath",
+                    "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex,
+                    "-SkipAppTreeRemoval",
                 ],
                 timeout=120,
             )
@@ -611,6 +634,59 @@ class InstallScriptTests(unittest.TestCase):
                 os.path.exists(start_menu_dir),
                 "Start Menu folder was not removed: %s" % proc.stdout,
             )
+
+    def test_missing_blitz_skips_ifeo_and_reports_skipped(self):
+        # No Blitz.exe at the resolved dir: wrapper config + IFEO are skipped
+        # with a clear warning, the install still succeeds, and the result
+        # file records ifeo as skipped (never ok).
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _make_payload_app(tmp)
+            base = os.path.join(app, "scripts")
+            build_dir = os.path.join(tmp, "build")
+            blitz_dir = os.path.join(tmp, "BlitzMissing")
+            os.makedirs(blitz_dir)
+            base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            parent = base_key + "\\IFEO"
+            key_path = parent + "\\Blitz.exe"
+
+            try:
+                proc = _ps_script(
+                    INSTALL,
+                    [
+                        "-Base",
+                        base,
+                        "-BuildDir",
+                        build_dir,
+                        "-SkipShortcuts",
+                        "-SkipAutostart",
+                        "-VersionFilePath",
+                        os.path.join(tmp, "version.txt"),
+                        "-SkipUninstallRegister",
+                        "-IfeoRootPath",
+                        parent,
+                        "-BlitzInstallDir",
+                        blitz_dir,
+                    ],
+                    timeout=180,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("Blitz not found at", proc.stdout)
+                self.assertIn("update protection skipped", proc.stdout)
+                self.assertIn("rerun Setup after installing Blitz", proc.stdout)
+                self.assertFalse(
+                    os.path.exists(os.path.join(app, "wrapper", "wrapper.config.json")),
+                    "wrapper config written despite missing Blitz",
+                )
+                self.assertEqual(_debugger_value(key_path), "")
+                with open(
+                    os.path.join(build_dir, "install-result.json"), encoding="utf-8"
+                ) as fh:
+                    result = json.load(fh)
+                self.assertEqual(result["ifeo"], "skipped")
+                self.assertEqual(result["shortcuts"], "skipped")
+                self.assertEqual(result["retarget"], "skipped")
+            finally:
+                _remove_key(base_key)
 
 
 if __name__ == "__main__":

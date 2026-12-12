@@ -68,6 +68,139 @@ namespace BlitzNoAds
         // flow leaves it null.
         internal static Action<int, string> ProgressSink;
 
+        // Child process currently spawned by RunUninstall, tracked so the GUI
+        // cancel path can kill it. Null outside a spawn.
+        internal static Process ActiveProcess;
+
+        // GUI worker driving ExecuteCleanup, if any; cancellation is checked
+        // between phases. Null in the console flow.
+        internal static BackgroundWorker ActiveWorker;
+
+        private static Mutex _instanceMutex;
+
+        // Cross-process guard shared with Setup (same mutex name): only one
+        // installer at a time may mutate shortcuts/registry/app tree. An
+        // abandoned mutex (previous owner died) counts as acquired.
+        internal static bool TryAcquireSingleInstance()
+        {
+            try
+            {
+                _instanceMutex = new Mutex(false, @"Global\BlitzNoAds.Installer");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                try { _instanceMutex = new Mutex(false, @"BlitzNoAds.Installer"); }
+                catch { _instanceMutex = null; return true; }
+            }
+            catch { _instanceMutex = null; return true; }
+            try
+            {
+                return _instanceMutex.WaitOne(TimeSpan.Zero, false);
+            }
+            catch (AbandonedMutexException)
+            {
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        internal static bool IsCancellationPending()
+        {
+            BackgroundWorker worker = ActiveWorker;
+            return worker != null && worker.CancellationPending;
+        }
+
+        internal static void ThrowIfCancelled()
+        {
+            if (IsCancellationPending())
+            {
+                throw new OperationCanceledException("cancelled");
+            }
+        }
+
+        internal static void KillActiveProcess()
+        {
+            Process process = ActiveProcess;
+            if (process == null) { return; }
+            try
+            {
+                if (!process.HasExited)
+                {
+                    try
+                    {
+                        ProcessStartInfo killInfo = new ProcessStartInfo();
+                        killInfo.FileName = "taskkill.exe";
+                        killInfo.Arguments = "/T /F /PID " + process.Id;
+                        killInfo.UseShellExecute = false;
+                        killInfo.CreateNoWindow = true;
+                        using (Process killer = Process.Start(killInfo))
+                        {
+                            if (killer != null) { killer.WaitForExit(3000); }
+                        }
+                    }
+                    catch { }
+                    try { if (!process.HasExited) { process.Kill(); } }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // Best-effort UAC profile check: the elevated token's profile folder
+        // leaf vs the interactive desktop (explorer.exe) owner leaf. Returns a
+        // warning only when both are known and differ; any failure is silent.
+        internal static string GetProfileMismatchWarning()
+        {
+            try
+            {
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrWhiteSpace(profile)) { return null; }
+                string profileLeaf = Path.GetFileName(profile.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                string ownerLeaf = GetExplorerOwnerLeaf();
+                if (string.IsNullOrWhiteSpace(profileLeaf) || string.IsNullOrWhiteSpace(ownerLeaf)) { return null; }
+                if (string.Equals(profileLeaf, ownerLeaf, StringComparison.OrdinalIgnoreCase)) { return null; }
+                return "WARNING: this installer is running under a different user profile than the desktop. Shortcuts and settings may be created for the other account.";
+            }
+            catch { return null; }
+        }
+
+        private static string GetExplorerOwnerLeaf()
+        {
+            try
+            {
+                string powershell = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    "WindowsPowerShell\\v1.0\\powershell.exe");
+                if (!File.Exists(powershell)) { powershell = "powershell.exe"; }
+                ProcessStartInfo info = new ProcessStartInfo();
+                info.FileName = powershell;
+                info.Arguments = "-NoProfile -NonInteractive -Command \"$p = Get-CimInstance Win32_Process -Filter \\\"Name='explorer.exe'\\\" | Select-Object -First 1; if ($p) { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner; Write-Output $o.User }\"";
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardOutput = true;
+                info.RedirectStandardError = true;
+                using (Process process = Process.Start(info))
+                {
+                    if (process == null) { return null; }
+                    string output = process.StandardOutput.ReadToEnd();
+                    if (!process.WaitForExit(3000))
+                    {
+                        try { process.Kill(); } catch { }
+                        return null;
+                    }
+                    if (string.IsNullOrWhiteSpace(output)) { return null; }
+                    string owner = output.Trim().Split(new char[] { '\r', '\n' })[0].Trim();
+                    int slash = owner.LastIndexOf('\\');
+                    if (slash >= 0 && slash + 1 < owner.Length) { owner = owner.Substring(slash + 1); }
+                    return string.IsNullOrWhiteSpace(owner) ? null : owner;
+                }
+            }
+            catch { return null; }
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
@@ -98,6 +231,20 @@ namespace BlitzNoAds
                 "1",
                 StringComparison.Ordinal);
             bool gui = !dryRun && !silent && !noGui && !forceConsole && Environment.UserInteractive;
+
+            if (!dryRun && !TryAcquireSingleInstance())
+            {
+                string message = "Another Blitz NoAds installer is already running.";
+                if (gui)
+                {
+                    MessageBox.Show(message, "Blitz NoAds Clean", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    Console.Error.WriteLine("error: " + message);
+                }
+                return 1;
+            }
 
             try
             {
@@ -181,6 +328,11 @@ namespace BlitzNoAds
             CleanTargets targets = ComputeTargets();
 
             Console.WriteLine("Blitz NoAds Clean" + (dryRun ? " (dry run)" : ""));
+            string profileWarning = GetProfileMismatchWarning();
+            if (!string.IsNullOrEmpty(profileWarning))
+            {
+                Console.WriteLine(profileWarning);
+            }
             PrintTargets(targets);
 
             if (dryRun)
@@ -278,6 +430,7 @@ namespace BlitzNoAds
             // -RevertHosts is never passed here.
             ReportPhase(1, "Running the uninstall script...");
             string testArgs = BuildTestUninstallArgs();
+            bool uninstallOk = false;
             try
             {
                 bool embeddedAvailable = HasEmbeddedUninstallResources();
@@ -286,18 +439,22 @@ namespace BlitzNoAds
                 {
                     ReportOk("using installed uninstall.ps1 (hash verified): " + targets.UninstallScript);
                     int code = RunUninstall(targets.UninstallScript, targets.ScriptsDir, testArgs);
+                    ThrowIfCancelled();
                     if (code == 0)
                     {
+                        uninstallOk = true;
                         ReportOk("uninstall.ps1 finished");
                     }
                     else
                     {
-                        ReportWarn("uninstall.ps1 exited with code " + code + "; continuing");
+                        ReportFail("uninstall.ps1 exited with code " + code);
+                        failures.Add("uninstall.ps1 exited with code " + code);
                     }
                 }
                 else if (!embeddedAvailable)
                 {
-                    ReportWarn("embedded uninstall scripts not available; refusing to run the installed unverified copy");
+                    ReportFail("embedded uninstall scripts not available; refusing to run the installed unverified copy");
+                    failures.Add("embedded uninstall scripts not available; refusing to run the installed unverified copy");
                 }
                 else
                 {
@@ -309,20 +466,33 @@ namespace BlitzNoAds
                     WriteEmbeddedResource("UninstallPs1", Path.Combine(targets.ScriptsDir, "uninstall.ps1"));
                     WriteEmbeddedResource("WiringStatePs1", Path.Combine(targets.ScriptsDir, "wiring_state.ps1"));
                     WriteEmbeddedResource("HostsRevertPs1", Path.Combine(targets.ScriptsDir, "hosts_revert.ps1"));
+                    // Post-write verify (TOCTOU): re-hash what landed on disk
+                    // against the embedded bytes before spawning anything.
+                    if (!InstalledScriptsMatchEmbedded(targets.ScriptsDir))
+                    {
+                        throw new InvalidDataException("embedded script verification failed after extraction; refusing to run");
+                    }
                     string embeddedScript = Path.Combine(targets.ScriptsDir, "uninstall.ps1");
                     string statePath = Path.Combine(Path.Combine(targets.AppDir, "build"), "wiring-state.json");
                     ReportOk("using embedded uninstall.ps1 (extracted to app dir): " + embeddedScript);
                     string extraArgs = "-Base \"" + targets.ScriptsDir + "\" -StatePath \"" + statePath + "\"" + testArgs;
                     int code = RunUninstall(embeddedScript, targets.ScriptsDir, extraArgs);
+                    ThrowIfCancelled();
                     if (code == 0)
                     {
+                        uninstallOk = true;
                         ReportOk("embedded uninstall.ps1 finished");
                     }
                     else
                     {
-                        ReportWarn("embedded uninstall.ps1 exited with code " + code + "; continuing");
+                        ReportFail("embedded uninstall.ps1 exited with code " + code);
+                        failures.Add("embedded uninstall.ps1 exited with code " + code);
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -354,9 +524,19 @@ namespace BlitzNoAds
             ReportPhase(5, "Removing Start Menu shortcuts...");
             RemoveStartMenu(targets.StartMenuDir, failures);
 
-            // (6) Remove the extracted app tree with one lock retry.
+            // (6) Remove the extracted app tree with one lock retry. Gated on
+            // uninstall.ps1 success: on failure the tree (and its wiring
+            // state) stays in place so the uninstall can be retried.
             ReportPhase(6, "Removing the app tree...");
-            DeleteTreeWithRetry(targets.RootDir, "app dir tree", failures);
+            ThrowIfCancelled();
+            if (uninstallOk)
+            {
+                DeleteTreeWithRetry(targets.RootDir, "app dir tree", failures);
+            }
+            else
+            {
+                ReportFail("uninstall.ps1 did not succeed; app tree kept for retry: " + targets.RootDir);
+            }
 
             // (7) Optional cache wipe; only the three Blitz cache directories.
             if (wipeCache)
@@ -378,6 +558,7 @@ namespace BlitzNoAds
 
         private static void ReportPhase(int phase, string label)
         {
+            ThrowIfCancelled();
             Action<int, string> sink = ProgressSink;
             if (sink != null)
             {
@@ -472,8 +653,14 @@ namespace BlitzNoAds
         private static string BuildTestUninstallArgs()
         {
             // Only populated by the hermetic test overrides; a normal run keeps
-            // the installed/embedded defaults of uninstall.ps1.
+            // the installed/embedded defaults of uninstall.ps1. Clean always
+            // passes -SkipAppTreeRemoval: Clean deletes the app tree itself,
+            // synchronously and only after uninstall.ps1 succeeded, instead of
+            // racing the detached deleter inside uninstall.ps1.
             StringBuilder args = new StringBuilder();
+            args.Append("-SkipAppTreeRemoval");
+            AppendArgument(args, "-UninstallKeyPath",
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH"));
             AppendArgument(args, "-StartMenuDir",
                 Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_STARTMENU_DIR"));
             AppendArgument(args, "-BlitzInstallDir",
@@ -488,7 +675,7 @@ namespace BlitzNoAds
                 ifeoRoot = @"HKCU:\Software\BlitzNoAds-Clean-Test-Ifeo";
             }
             AppendArgument(args, "-IfeoRootPath", ifeoRoot);
-            return args.ToString();
+            return args.Length == 0 ? string.Empty : " " + args.ToString();
         }
 
         private static void AppendArgument(StringBuilder builder, string name, string value)
@@ -578,11 +765,6 @@ namespace BlitzNoAds
             }
         }
 
-        private static int RunUninstall(string scriptPath, string workingDirectory)
-        {
-            return RunUninstall(scriptPath, workingDirectory, null);
-        }
-
         private static int RunUninstall(string scriptPath, string workingDirectory, string extraArguments)
         {
             string powershell = Path.Combine(
@@ -617,10 +799,25 @@ namespace BlitzNoAds
             Process process = new Process();
             process.StartInfo = info;
             process.Start();
-            process.WaitForExit();
-            int exitCode = process.ExitCode;
-            process.Dispose();
-            return exitCode;
+            ActiveProcess = process;
+            try
+            {
+                // Poll in slices so a GUI cancel can kill the child; the final
+                // parameterless wait flushes any async handlers.
+                while (!process.WaitForExit(500))
+                {
+                }
+                process.WaitForExit();
+                return process.ExitCode;
+            }
+            finally
+            {
+                if (object.ReferenceEquals(ActiveProcess, process))
+                {
+                    ActiveProcess = null;
+                }
+                process.Dispose();
+            }
         }
 
         private static void CleanIfeo(string keyPath, List<string> failures)
@@ -1227,15 +1424,37 @@ namespace BlitzNoAds
         private FluentButton _btnRemove;
         private FluentButton _btnCancel;
         private FluentButton _btnClose;
+        private FluentButton _btnProgressCancel;
         private FluentCheckBox _chkCache;
         private System.Windows.Forms.Timer _marqueeTimer;
         private System.Windows.Forms.Timer _fadeTimer;
+        private System.Windows.Forms.Timer _timeoutTimer;
         private bool _completed;
+        private bool _cancelTimedOut;
 
         public int ExitCode { get; private set; }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // Closing while the worker runs: ask first, then cancel + kill the
+            // child and defer the close until the worker reports cancelled.
+            if (_worker != null && _worker.IsBusy)
+            {
+                DialogResult answer = MessageBox.Show(
+                    "Cleanup is still running. Cancel it?",
+                    "Blitz NoAds Clean",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                ExitCode = 1;
+                e.Cancel = true;
+                RequestWorkerCancel();
+                return;
+            }
             // Closing the window before the result page (X button, Alt+F4,
             // Cancel, Esc) means the user cancelled: report it as a failure
             // exit unless the run already finished and set its own code.
@@ -1244,6 +1463,27 @@ namespace BlitzNoAds
                 ExitCode = 1;
             }
             base.OnFormClosing(e);
+        }
+
+        private void RequestWorkerCancel()
+        {
+            try { _worker.CancelAsync(); }
+            catch { }
+            Clean.KillActiveProcess();
+            if (_statusLabel != null) { _statusLabel.Text = "Cancelling..."; }
+        }
+
+        private void RequestCancelWithConfirm()
+        {
+            if (_worker == null || !_worker.IsBusy) { return; }
+            DialogResult answer = MessageBox.Show(
+                "Cancel cleanup?",
+                "Blitz NoAds Clean",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) { return; }
+            ExitCode = 1;
+            RequestWorkerCancel();
         }
 
         public CleanForm()
@@ -1279,6 +1519,7 @@ namespace BlitzNoAds
 
             _worker = new BackgroundWorker();
             _worker.WorkerReportsProgress = true;
+            _worker.WorkerSupportsCancellation = true;
             _worker.DoWork += WorkerDoWork;
             _worker.ProgressChanged += WorkerProgressChanged;
             _worker.RunWorkerCompleted += WorkerCompleted;
@@ -1301,6 +1542,25 @@ namespace BlitzNoAds
 
             _btnRemove.Click += delegate { StartCleanup(); };
             _btnCancel.Click += delegate { ExitCode = 1; Close(); };
+
+            _timeoutTimer = new System.Windows.Forms.Timer { Interval = 600000 };
+            _timeoutTimer.Tick += delegate
+            {
+                _timeoutTimer.Stop();
+                _cancelTimedOut = true;
+                if (_worker != null && _worker.IsBusy)
+                {
+                    ExitCode = 1;
+                    RequestWorkerCancel();
+                }
+            };
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            try { _btnRemove.Focus(); }
+            catch { }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1309,6 +1569,10 @@ namespace BlitzNoAds
             {
                 ExitCode = 1;
                 Close();
+            }
+            else if (e.KeyCode == Keys.Escape && _progressPanel.Visible)
+            {
+                RequestCancelWithConfirm();
             }
             base.OnKeyDown(e);
         }
@@ -1424,6 +1688,15 @@ namespace BlitzNoAds
             note.Location = new Point(x, 416);
             _optionsPanel.Controls.Add(note);
 
+            string profileWarning = Clean.GetProfileMismatchWarning();
+            if (!string.IsNullOrEmpty(profileWarning))
+            {
+                Label warning = MakeLabel(profileWarning, 9.5f, true, _pal.Danger);
+                warning.Location = new Point(x, 448);
+                warning.AutoSize = false; warning.Size = new Size(548, 44);
+                _optionsPanel.Controls.Add(warning);
+            }
+
             _btnRemove = new FluentButton
             {
                 Palette = _pal,
@@ -1476,11 +1749,13 @@ namespace BlitzNoAds
             _progressPanel.Controls.Add(heading);
 
             _statusLabel = MakeLabel("Preparing...", 10.5f, false, _pal.TextSecondary);
+            _statusLabel.AccessibleName = "Cleanup status";
             _statusLabel.Location = new Point(x, 74);
             _statusLabel.AutoSize = false; _statusLabel.Size = new Size(548, 26);
             _progressPanel.Controls.Add(_statusLabel);
 
             _bar = new FluentProgressBar { Palette = _pal, Location = new Point(x, 112), Width = 548 };
+            _bar.AccessibleName = "Cleanup progress";
             _progressPanel.Controls.Add(_bar);
 
             CardPanel logCard = new CardPanel { Palette = _pal, Location = new Point(x, 140), Size = new Size(548, 330) };
@@ -1494,10 +1769,16 @@ namespace BlitzNoAds
                 ForeColor = _pal.TextSecondary,
                 Font = new Font("Consolas", 9f),
                 Location = new Point(12, 12),
-                Size = new Size(logCard.Width - 24, logCard.Height - 24)
+                Size = new Size(logCard.Width - 24, logCard.Height - 24),
+                AccessibleName = "Cleanup log"
             };
             logCard.Controls.Add(_logBox);
             _progressPanel.Controls.Add(logCard);
+
+            _btnProgressCancel = new FluentButton { Palette = _pal, Primary = false, Text = "&Cancel", Location = new Point(452, 512) };
+            _btnProgressCancel.AccessibleName = "Cancel cleanup";
+            _btnProgressCancel.Click += delegate { RequestCancelWithConfirm(); };
+            _progressPanel.Controls.Add(_btnProgressCancel);
             host.Controls.Add(_progressPanel);
         }
 
@@ -1527,6 +1808,21 @@ namespace BlitzNoAds
             _progressPanel.Visible = panel == _progressPanel;
             _donePanel.Visible = panel == _donePanel;
             if (panel == _progressPanel) { ControlBox = false; }
+            if (panel == _optionsPanel)
+            {
+                AcceptButton = _btnRemove;
+                CancelButton = _btnCancel;
+            }
+            else if (panel == _progressPanel)
+            {
+                AcceptButton = null;
+                CancelButton = _btnProgressCancel;
+            }
+            else if (panel == _donePanel)
+            {
+                AcceptButton = _btnClose;
+                CancelButton = null;
+            }
             if (fade)
             {
                 Opacity = 0.55;
@@ -1536,12 +1832,14 @@ namespace BlitzNoAds
 
         private void StartCleanup()
         {
+            _cancelTimedOut = false;
             _bar.Value = 0;
             _bar.MarqueeMode = true;
             _statusLabel.Text = "Preparing...";
             ShowPage(_progressPanel, true);
             ControlBox = false;
             _marqueeTimer.Start();
+            _timeoutTimer.Start();
             _worker.RunWorkerAsync(_chkCache.Checked);
         }
 
@@ -1551,12 +1849,22 @@ namespace BlitzNoAds
             bool wipeCache = e.Argument is bool ? (bool)e.Argument : false;
             Clean.LogSink = delegate(string line) { worker.ReportProgress(-1, "LOG:" + line); };
             Clean.ProgressSink = delegate(int percent, string label) { worker.ReportProgress(percent, label); };
+            Clean.ActiveWorker = worker;
             try
             {
                 e.Result = Clean.ExecuteCleanup(_targets, wipeCache);
+                if (worker.CancellationPending)
+                {
+                    e.Cancel = true;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                e.Cancel = true;
             }
             finally
             {
+                Clean.ActiveWorker = null;
                 Clean.ProgressSink = null;
             }
         }
@@ -1580,8 +1888,20 @@ namespace BlitzNoAds
         private void WorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
         {
             _marqueeTimer.Stop();
+            _timeoutTimer.Stop();
             _bar.MarqueeMode = false;
             ControlBox = true;
+
+            if (e.Cancelled)
+            {
+                ExitCode = 1;
+                ShowResult(true, "Removal cancelled",
+                    (_cancelTimedOut
+                        ? "Cleanup timed out after 10 minutes and was cancelled.\r\n\r\n"
+                        : "Cleanup was cancelled.\r\n\r\n") +
+                    "Blitz NoAds may be only partly removed. Run Clean again to finish.");
+                return;
+            }
 
             if (e.Error != null)
             {
