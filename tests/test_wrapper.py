@@ -11,6 +11,7 @@ Skipped when csc.exe is unavailable.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -284,6 +285,44 @@ class WrapperTests(unittest.TestCase):
         self._run(["--updated"])
         self.assertEqual(os.stat(self.real).st_mtime_ns, before)
         self.assertEqual(self._log_text().count("refreshed hardlink"), log_before)
+
+    def test_same_size_update_via_rename_refreshes_hardlink(self):
+        def _sha256(path):
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+
+        # Baseline: first launch creates the hardlink to build A.
+        self._run(["--updated"])
+        self.assertEqual(_sha256(self.real), _sha256(self.target))
+
+        # Build B from identical source: same size, no version resource,
+        # different MVID/content hash — the same-length update case that
+        # length/version checks alone cannot see.
+        recorder_b = os.path.join(self.build, "recorder-b.exe")
+        recorder_source = os.path.join(self.build, "FakeApp.cs")
+        _csc(
+            [
+                "/target:exe",
+                "/optimize+",
+                "/out:" + recorder_b,
+                "/reference:" + os.path.join(self.framework, "System.dll"),
+                recorder_source,
+            ],
+            self.framework,
+        )
+        if os.path.getsize(recorder_b) != os.path.getsize(self.target):
+            self.skipTest("recorder builds differ in size; rename case not pinned")
+        if _sha256(recorder_b) == _sha256(self.target):
+            self.skipTest("recorder builds are byte-identical; cannot distinguish")
+
+        # Updater-style rename-replace (new inode), then relaunch.
+        os.replace(recorder_b, self.target)
+        log_before = self._log_text().count("refreshed hardlink")
+        self._run(["--updated"])
+        self.assertEqual(_sha256(self.real), _sha256(self.target))
+        self.assertEqual(
+            self._log_text().count("refreshed hardlink"), log_before + 1
+        )
 
     def test_deleted_hardlink_is_recreated(self):
         self._run(["--updated"])

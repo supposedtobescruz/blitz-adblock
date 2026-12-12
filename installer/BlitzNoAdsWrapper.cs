@@ -515,7 +515,8 @@ namespace BlitzNoAds
                 if (!refresh)
                 {
                     refresh = LengthDiffers(sourcePath, realPath) ||
-                        VersionDiffers(sourcePath, realPath);
+                        VersionDiffers(sourcePath, realPath) ||
+                        WriteTimeDiffers(sourcePath, realPath);
                 }
 
                 if (!refresh)
@@ -589,7 +590,8 @@ namespace BlitzNoAds
                     }
 
                     bool refresh = !File.Exists(destination) ||
-                        LengthDiffers(source, destination);
+                        LengthDiffers(source, destination) ||
+                        WriteTimeDiffers(source, destination);
                     if (!refresh)
                     {
                         continue;
@@ -617,6 +619,16 @@ namespace BlitzNoAds
         private static bool LengthDiffers(string left, string right)
         {
             return new FileInfo(left).Length != new FileInfo(right).Length;
+        }
+
+        private static bool WriteTimeDiffers(string left, string right)
+        {
+            // An updater that rename-replaces Blitz.exe leaves the hardlink
+            // pointing at the old inode, so the write times diverge. When
+            // both paths share one inode the times always match. This
+            // catches same-length updates whose PE padding hides the change
+            // from the length and version-resource checks.
+            return File.GetLastWriteTimeUtc(left) != File.GetLastWriteTimeUtc(right);
         }
 
         private static bool VersionDiffers(string left, string right)
