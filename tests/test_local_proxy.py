@@ -1041,5 +1041,129 @@ class BlitzAliveTests(unittest.TestCase):
             self.assertTrue(local_proxy.blitz_alive())
 
 
+class _ChunkSocket:
+    """Fake upstream: hands out scripted chunks, then EOF."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+class _SinkSocket:
+    def __init__(self):
+        self.data = b""
+
+    def sendall(self, chunk):
+        self.data += chunk
+
+
+class FramingRelayTests(unittest.TestCase):
+    def _relay(self, chunks, method="GET"):
+        upstream = _ChunkSocket(chunks)
+        client = _SinkSocket()
+        local_proxy.relay_response(
+            upstream, client, 5.0, threading.Event(), method=method
+        )
+        return upstream, client
+
+    def test_content_length_response_completes_without_eof(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        upstream, client = self._relay(
+            [head + b"he", b"lloEXTRA", b"never-read"]
+        )
+        # Exactly the framed body is forwarded; the relay returns without
+        # consuming further chunks (no waiting for EOF on keep-alive).
+        self.assertEqual(client.data, head + b"hello")
+        self.assertEqual(upstream.chunks, [b"never-read"])
+
+    def test_content_length_zero_completes_after_headers(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        upstream, client = self._relay([head, b"never-read"])
+        self.assertEqual(client.data, head)
+        self.assertEqual(upstream.chunks, [b"never-read"])
+
+    def test_head_response_has_no_body(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        upstream, client = self._relay([head + b"hello"], method="HEAD")
+        self.assertEqual(client.data, head)
+        self.assertEqual(upstream.chunks, [])
+
+    def test_204_response_has_no_body(self):
+        head = b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n"
+        _upstream, client = self._relay([head + b"hello"])
+        self.assertEqual(client.data, head)
+
+    def test_chunked_response_completes_at_terminal_chunk(self):
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        body = b"5\r\nhello\r\n0\r\n\r\n"
+        upstream, client = self._relay([head + body[:4], body[4:], b"never-read"])
+        self.assertEqual(client.data, head + body)
+        self.assertEqual(upstream.chunks, [b"never-read"])
+
+    def test_unframed_response_relays_until_eof(self):
+        head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+        _upstream, client = self._relay([head + b"ab", b"cd"])
+        self.assertEqual(client.data, head + b"abcd")
+
+    def test_tunnel_survives_idle_longer_than_timeout(self):
+        client_relay, client_peer = socket.socketpair()
+        upstream_relay, upstream_peer = socket.socketpair()
+        shutdown = threading.Event()
+        thread = threading.Thread(
+            target=local_proxy.relay_tunnel,
+            args=(client_relay, upstream_relay, 0.05, shutdown),
+            daemon=True,
+        )
+        thread.start()
+        try:
+            # Idle for well past the old 0.05s tunnel timeout, then data
+            # must still relay in both directions.
+            time.sleep(0.3)
+            upstream_peer.sendall(b"late-downstream")
+            client_relay.settimeout(5.0)
+            self.assertEqual(client_peer.recv(4096), b"late-downstream")
+            client_peer.sendall(b"late-upstream")
+            upstream_peer.settimeout(5.0)
+            self.assertEqual(upstream_peer.recv(4096), b"late-upstream")
+        finally:
+            shutdown.set()
+            for sock in (client_relay, client_peer, upstream_relay, upstream_peer):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            thread.join(timeout=3)
+
+
+class LoggerStdoutTests(unittest.TestCase):
+    def test_file_configured_stdout_only_handshake_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "proxy.log")
+            logger = local_proxy.Logger(path)
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    logger.log("ALLOW CONNECT example.com:443")
+                    logger.log("PORT 12345")
+            finally:
+                logger.close()
+            stdout = out.getvalue()
+            self.assertNotIn("ALLOW CONNECT", stdout)
+            self.assertIn("PORT 12345", stdout)
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("ALLOW CONNECT example.com:443", text)
+            self.assertIn("PORT 12345", text)
+
+    def test_no_file_stdout_gets_all_lines(self):
+        logger = local_proxy.Logger(None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            logger.log("ALLOW CONNECT example.com:443")
+        self.assertIn("ALLOW CONNECT example.com:443", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,25 +66,42 @@ function Assert-ValidHost([string]$HostName) {
 }
 
 function Get-PublicSuffixLength([string[]]$Labels, $Rules) {
+    # Verbatim mirror of make_pac.py _public_suffix_length: the prevailing rule
+    # is the LONGEST match among exact/wildcard/exception rules (ties go to the
+    # exception); an exception winner drops its leftmost label. Never return
+    # early on an exception: a longer exact match elsewhere must still win.
     $count = $Labels.Length
     $best = 0
+    $bestIsException = $false
     for ($i = 0; $i -lt $count; $i++) {
         $candidate = ($Labels[$i..($count - 1)] -join '.')
-        if ($Rules.Exception.Contains($candidate)) { return $count - $i - 1 }
+        $length = $count - $i
+        if ($Rules.Exception.Contains($candidate)) {
+            if ($length -gt $best -or ($length -eq $best -and -not $bestIsException)) {
+                $best = $length
+                $bestIsException = $true
+            }
+        }
         if ($Rules.Exact.Contains($candidate)) {
-            $length = $count - $i
-            if ($length -gt $best) { $best = $length }
+            if ($length -gt $best -or ($length -eq $best -and -not $bestIsException)) {
+                $best = $length
+                $bestIsException = $false
+            }
         }
     }
     for ($i = 0; $i -lt ($count - 1); $i++) {
         $tail = ($Labels[($i + 1)..($count - 1)] -join '.')
         if ($Rules.Wildcard.Contains($tail)) {
             $length = $count - $i
-            if ($length -gt $best) { $best = $length }
+            if ($length -gt $best -or ($length -eq $best -and -not $bestIsException)) {
+                $best = $length
+                $bestIsException = $false
+            }
         }
     }
-    if ($best) { return $best }
-    return 1
+    if ($best -eq 0) { return 1 }
+    if ($bestIsException) { return $best - 1 }
+    return $best
 }
 
 function Test-PublicSuffix([string]$HostName, $Rules) {

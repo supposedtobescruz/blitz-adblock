@@ -225,14 +225,22 @@ class Logger:
 
     def log(self, message: str) -> None:
         line = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
+        file_configured = False
         with self.lock:
             self._rotate_if_needed()
             if self.fh:
+                file_configured = True
                 try:
                     self.fh.write(line + "\n")
                     self.fh.flush()
                 except OSError:
                     pass
+        # With a log file configured, stdout is the launcher handshake channel:
+        # only PORT lines may go there (the launcher parses "PORT <n>" from the
+        # redirected stdout file, which must not also accumulate every log
+        # line). Without a file, stdout stays the log sink.
+        if file_configured and not message.startswith("PORT "):
+            return
         try:
             print(line, flush=True)
         except OSError:
@@ -858,7 +866,7 @@ class ProxyServer:
                 self._forward_chunked(client, upstream, rest, shutdown, body_deadline)
             elif length:
                 self._forward_length(client, upstream, rest, length, shutdown, body_deadline)
-            relay_response(upstream, client, self.timeout, shutdown)
+            relay_response(upstream, client, self.timeout, shutdown, method=method)
         finally:
             try:
                 upstream.close()
@@ -927,16 +935,17 @@ def relay_tunnel(client: socket.socket, upstream: socket.socket, timeout: float,
 
     EOF from one side shuts down the write half of the other side and keeps
     relaying the opposite direction until it also ends, then both sockets are
-    left to the caller to close. Idle time is bounded by ``timeout``.
+    left to the caller to close. An established tunnel has NO idle timeout:
+    ``timeout`` is kept in the signature for caller compatibility but is not
+    applied here, because a CONNECT tunnel idle for minutes (a parked HTTPS
+    connection) is normal and must not be torn down. The relay ends only on
+    shutdown, a socket error, or EOF in both directions.
     """
     sockets = [client, upstream]
     readable = {client: True, upstream: True}
-    last_activity = time.monotonic()
     while not shutdown.is_set():
         active = [sock for sock in sockets if readable[sock]]
         if not active:
-            break
-        if time.monotonic() - last_activity > timeout:
             break
         try:
             ready, _, _ = select.select(active, [], [], ACCEPT_TIMEOUT)
@@ -958,7 +967,6 @@ def relay_tunnel(client: socket.socket, upstream: socket.socket, timeout: float,
                 readable[source] = False
                 _shutdown_write(destination)
                 continue
-            last_activity = time.monotonic()
             try:
                 destination.sendall(chunk)
             except OSError:
@@ -966,9 +974,41 @@ def relay_tunnel(client: socket.socket, upstream: socket.socket, timeout: float,
                 _shutdown_write(destination)
 
 
+def _parse_response_head(head: bytes):
+    """Return (status, headers) for a response head; (0, []) when unparsable."""
+    lines = head.split(b"\r\n")
+    parts = lines[0].decode("latin-1").strip().split()
+    try:
+        status = int(parts[1]) if len(parts) >= 2 else 0
+    except ValueError:
+        status = 0
+    headers = []
+    for raw in lines[1:]:
+        if not raw:
+            continue
+        name, _, value = raw.partition(b":")
+        headers.append((name.decode("latin-1").strip(), value.decode("latin-1").strip()))
+    return status, headers
+
+
 def relay_response(upstream: socket.socket, client: socket.socket, timeout: float,
-                   shutdown: threading.Event) -> None:
-    """Relay an HTTP response until EOF or an idle timeout."""
+                   shutdown: threading.Event, method: str = "GET") -> None:
+    """Relay one HTTP response, framing-aware.
+
+    Bytes are forwarded untouched, but the relay stops as soon as the framed
+    body is complete instead of parking until EOF on a keep-alive connection:
+    HEAD/1xx/204/304 responses end after the header block, a Content-Length
+    body ends after exactly that many bytes, and a chunked body ends at the
+    terminal chunk. Responses with no usable framing (including 101 upgrades)
+    fall back to relaying until EOF or a recv timeout, as before. ``timeout``
+    bounds each recv only; request header/body absolute deadlines live in the
+    forwarding paths and are untouched here.
+    """
+    pending = b""
+    header_done = False
+    mode = "eof"  # one of: none, length, chunked, eof
+    remaining = 0
+    tracker = None
     while not shutdown.is_set():
         try:
             chunk = upstream.recv(RELAY_CHUNK)
@@ -979,7 +1019,57 @@ def relay_response(upstream: socket.socket, client: socket.socket, timeout: floa
         if not chunk:
             return
         try:
-            client.sendall(chunk)
+            if not header_done:
+                pending += chunk
+                index = pending.find(b"\r\n\r\n")
+                if index == -1:
+                    if len(pending) > MAX_HEADER_BYTES:
+                        return
+                    continue
+                head = pending[:index]
+                rest = pending[index + 4:]
+                pending = b""
+                header_done = True
+                status, headers = _parse_response_head(head)
+                client.sendall(head + b"\r\n\r\n")
+                if (method.upper() == "HEAD" or status in (204, 304)
+                        or (100 <= status < 200 and status != 101)):
+                    return
+                if body_is_chunked(headers):
+                    mode = "chunked"
+                    tracker = ChunkedTracker()
+                elif header_value(headers, "content-length") is None:
+                    # No length framing at all: body is close-delimited.
+                    mode = "eof"
+                else:
+                    try:
+                        remaining = content_length(headers)
+                    except ValueError:
+                        remaining = -1
+                    mode = "length" if remaining >= 0 else "eof"
+                    if remaining == 0:
+                        return
+                chunk = rest
+                if not chunk:
+                    continue
+            if mode == "none":
+                return
+            if mode == "length":
+                piece = chunk[:remaining]
+                if piece:
+                    client.sendall(piece)
+                remaining -= len(piece)
+                if remaining <= 0:
+                    return
+            elif mode == "chunked":
+                client.sendall(chunk)
+                try:
+                    if tracker.feed(chunk):
+                        return
+                except ValueError:
+                    return
+            else:
+                client.sendall(chunk)
         except OSError:
             return
 

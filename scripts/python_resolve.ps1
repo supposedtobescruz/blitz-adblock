@@ -8,16 +8,16 @@
 # Resolution order:
 #   1. the first line of build\python-path.txt, but only when it is a real
 #      interpreter: leaf name python.exe or py.exe, not under WindowsApps, the
-#      file exists, and it still answers
-#      ``-c "import sys; print(sys.executable)"``. The cache file is executed on
-#      every launch, so anything that fails a check is ignored and a PATH
-#      candidate is resolved instead.
+#      file exists, and it still answers the bounded probe below. The cache
+#      file is executed on every launch, so anything that fails a check is
+#      ignored and a PATH candidate is resolved instead.
 #   2. each candidate in order: ``py -3`` first, then ``python``. Every PATH
 #      match for a candidate is probed (at most 10 per candidate) because the
 #      first match can be a broken wrapper while a real interpreter follows.
 # The first working interpreter is cached as UTF-8 in python-path.txt.
 
-$script:BlitzPythonProbe = 'import sys; print(sys.executable)'
+$script:BlitzPythonProbe = 'import sys; print((sys.version_info[0], sys.version_info[1])); print(sys.executable)'
+$script:BlitzPythonProbeTimeoutMs = 5000
 $script:BlitzPythonDefaultCache = Join-Path $PSScriptRoot '..\build'
 
 function Test-BlitzPythonPath([string]$Path) {
@@ -37,18 +37,86 @@ function Test-BlitzPythonCacheEntry([string]$Path) {
     return ($leaf -eq 'python.exe' -or $leaf -eq 'py.exe')
 }
 
-function Get-BlitzPythonProbe([string]$Exe, [switch]$UsePyLauncher) {
-    if ($UsePyLauncher) {
-        $lines = @(& $Exe -3 -c $script:BlitzPythonProbe 2>$null)
+function Invoke-BlitzPythonProbeCapture {
+    # Runs one candidate probe with a hard timeout. Diagnostics.Process (not
+    # the call operator) so a hung/broken candidate can be killed at the
+    # deadline instead of stalling every launch. .cmd/.bat candidates run
+    # through cmd.exe, which is the only way Process can start them with
+    # redirected output.
+    param(
+        [string]$Exe,
+        [switch]$UsePyLauncher,
+        [int]$TimeoutMs = 5000
+    )
+    if (-not $Exe) { return $null }
+    if ($TimeoutMs -le 0) { $TimeoutMs = 5000 }
+    $inner = ''
+    if ($UsePyLauncher) { $inner += '-3 ' }
+    $inner += '-c "' + $script:BlitzPythonProbe + '"'
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $extension = [System.IO.Path]::GetExtension($Exe).ToLowerInvariant()
+    if ($extension -eq '.cmd' -or $extension -eq '.bat') {
+        $comSpec = $env:ComSpec
+        if (-not $comSpec) { $comSpec = 'cmd.exe' }
+        $psi.FileName = $comSpec
+        $psi.Arguments = '/c ""' + $Exe + '" ' + $inner + '"'
     }
     else {
-        $lines = @(& $Exe -c $script:BlitzPythonProbe 2>$null)
+        $psi.FileName = $Exe
+        $psi.Arguments = $inner
     }
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        $line = ([string]$lines[$i]).Trim()
-        if ($line) { return $line }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        if (-not $proc.Start()) { return $null }
     }
-    return $null
+    catch {
+        return $null
+    }
+    if (-not $proc.WaitForExit($TimeoutMs)) {
+        try { $proc.Kill() } catch { $null = $_ }
+        try { [void]$proc.WaitForExit(2000) } catch { $null = $_ }
+        return $null
+    }
+    try {
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        if ($proc.ExitCode -ne 0) { return $null }
+    }
+    catch {
+        return $null
+    }
+    return @($stdout -split "`r?`n")
+}
+
+function Get-BlitzPythonProbe {
+    param(
+        [string]$Exe,
+        [switch]$UsePyLauncher,
+        [int]$TimeoutMs = 0
+    )
+    if ($TimeoutMs -le 0) { $TimeoutMs = $script:BlitzPythonProbeTimeoutMs }
+    $lines = Invoke-BlitzPythonProbeCapture -Exe $Exe -UsePyLauncher:$UsePyLauncher -TimeoutMs $TimeoutMs
+    if ($null -eq $lines) { return $null }
+    $versionOk = $false
+    $exeLine = $null
+    foreach ($raw in $lines) {
+        $line = ([string]$raw).Trim()
+        if ($line -match '^\(\s*(\d+)\s*,\s*(\d+)') {
+            $major = [int]$Matches[1]
+            $minor = [int]$Matches[2]
+            if ($major -gt 3 -or ($major -eq 3 -and $minor -ge 9)) {
+                $versionOk = $true
+            }
+            continue
+        }
+        if ($line) { $exeLine = $line }
+    }
+    if (-not $versionOk) { return $null }
+    return $exeLine
 }
 
 function Save-BlitzPythonPath([string]$Exe, [string]$CacheDir) {
@@ -66,7 +134,8 @@ function Save-BlitzPythonPath([string]$Exe, [string]$CacheDir) {
 function Get-BlitzPython {
     param(
         [string]$CacheDir = $script:BlitzPythonDefaultCache,
-        [string[]]$Candidates = @('py', 'python')
+        [string[]]$Candidates = @('py', 'python'),
+        [int]$ProbeTimeoutMs = 5000
     )
     $cacheFile = $null
     if ($CacheDir) {
@@ -77,7 +146,7 @@ function Get-BlitzPython {
             if ($cached) { $cached = ($cached -split "`r?`n")[0].Trim() }
             if (Test-BlitzPythonCacheEntry $cached) {
                 try {
-                    $exe = Get-BlitzPythonProbe $cached
+                    $exe = Get-BlitzPythonProbe $cached -TimeoutMs $ProbeTimeoutMs
                     if ($exe -and (Test-BlitzPythonPath $exe)) { return $exe }
                 }
                 catch {
@@ -105,7 +174,7 @@ function Get-BlitzPython {
             $probes++
 
             try {
-                $exe = Get-BlitzPythonProbe $source -UsePyLauncher:$launcher
+                $exe = Get-BlitzPythonProbe $source -UsePyLauncher:$launcher -TimeoutMs $ProbeTimeoutMs
             }
             catch {
                 continue

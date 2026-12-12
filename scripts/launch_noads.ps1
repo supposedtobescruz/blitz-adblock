@@ -19,8 +19,9 @@
 #     disables that long-running part; -NoWatch skips the watcher entirely.
 #   * -UseLocalProxy switches to the opt-in loopback filtering proxy instead
 #     (fail-closed: Blitz is not started if the proxy cannot listen). PAC stays
-#     the default; proxy mode skips watch_update.py and needs a manual relaunch
-#     after a Blitz update.
+#     the default; proxy mode also spawns the watcher, whose restart goes
+#     back through this launcher with BLITZ_NOADS_USE_PROXY=1 instead of
+#     applying the PAC.
 param(
     [string]$Base = $PSScriptRoot,
     [string]$Exe = (Join-Path $env:LOCALAPPDATA 'Programs\Blitz\Blitz.exe'),
@@ -34,6 +35,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Watcher restarts in proxy mode cannot pass -UseLocalProxy: they set this env
+# var instead (see watch_update.py restart_blitz). Honoring it here keeps a
+# mid-session update restart in proxy mode rather than falling back to PAC.
+if ($env:BLITZ_NOADS_USE_PROXY -eq '1') { $UseLocalProxy = $true }
 
 $dialogEnabled = -not $NoDialog
 
@@ -305,8 +311,12 @@ if ($pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled) {
                 $confirm = Show-ConfirmDialog $confirmMessage 'Blitz NoAds update'
                 if ($confirm) {
                     try {
-                        if (-not $assetUri -or $assetUri.Scheme -ne 'https' -or
-                            ($assetUri.Host -notlike '*github.com' -and $assetUri.Host -notlike '*githubusercontent.com')) {
+                        $assetHostName = if ($assetUri) { $assetUri.Host.ToLowerInvariant() } else { '' }
+                        $trustedAssetHost = ($assetHostName -eq 'github.com' -or
+                            $assetHostName.EndsWith('.github.com') -or
+                            $assetHostName -eq 'githubusercontent.com' -or
+                            $assetHostName.EndsWith('.githubusercontent.com'))
+                        if (-not $assetUri -or $assetUri.Scheme -ne 'https' -or -not $trustedAssetHost) {
                             throw "refusing update download from untrusted URL: $($parsed.asset_url)"
                         }
                         $updatesDir = Join-Path $buildDir 'updates'
@@ -315,6 +325,44 @@ if ($pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled) {
                         Invoke-WebRequest -Uri $parsed.asset_url -OutFile $dest -TimeoutSec 120 -UseBasicParsing
                         if ($parsed.asset_size -and (Get-Item -LiteralPath $dest).Length -ne [long]$parsed.asset_size) {
                             throw "downloaded size mismatch for $assetName"
+                        }
+                        # Integrity, fail closed: fetch the release's SHA256SUMS.txt
+                        # (sibling of the asset URL) and verify before RunAs. A
+                        # missing sums entry or a failed fetch refuses the update.
+                        $sumsUri = $null
+                        try { $sumsUri = New-Object System.Uri($assetUri, 'SHA256SUMS.txt') } catch { $null = $_ }
+                        $sumsHostName = if ($sumsUri) { $sumsUri.Host.ToLowerInvariant() } else { '' }
+                        $trustedSumsHost = ($sumsHostName -eq 'github.com' -or
+                            $sumsHostName.EndsWith('.github.com') -or
+                            $sumsHostName -eq 'githubusercontent.com' -or
+                            $sumsHostName.EndsWith('.githubusercontent.com'))
+                        if (-not $sumsUri -or $sumsUri.Scheme -ne 'https' -or -not $trustedSumsHost) {
+                            throw "refusing update: SHA256SUMS.txt from untrusted URL for $assetName"
+                        }
+                        $sumsDest = Join-Path $updatesDir 'SHA256SUMS.txt'
+                        try {
+                            Invoke-WebRequest -Uri $sumsUri.AbsoluteUri -OutFile $sumsDest -TimeoutSec 120 -UseBasicParsing
+                        }
+                        catch {
+                            throw "refusing update: could not fetch SHA256SUMS.txt: $($_.Exception.Message)"
+                        }
+                        $expectedHash = $null
+                        foreach ($sumLine in (Get-Content -LiteralPath $sumsDest)) {
+                            $parts = @($sumLine.Trim() -split '\s+' | Where-Object { $_ })
+                            if ($parts.Count -ge 2) {
+                                $sumName = [System.IO.Path]::GetFileName($parts[1].TrimStart('*'))
+                                if ($sumName -eq $assetName) {
+                                    $expectedHash = $parts[0].ToLowerInvariant()
+                                    break
+                                }
+                            }
+                        }
+                        if (-not $expectedHash) {
+                            throw "refusing update: no SHA256SUMS.txt entry for $assetName"
+                        }
+                        $actualHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+                        if ($actualHash -ne $expectedHash) {
+                            throw "refusing update: SHA256 mismatch for $assetName"
                         }
                         $proc = Start-Process $dest -Verb RunAs -ArgumentList '--silent' -Wait -PassThru
                         Write-LauncherLog "update installer exit code: $($proc.ExitCode)"
@@ -456,26 +504,65 @@ else {
 }
 
 # --- repair shortcuts after a Blitz update ----------------------------------
+# Throttled: repair only needs to run when Blitz.exe itself changed. The stamp
+# file records exe length+mtime of the last successful repair spawn; an
+# unchanged exe skips the powershell spawn entirely.
 $repair = Join-Path $Base 'repair_shortcuts.ps1'
+$repairStampFile = Join-Path $buildDir '.repair-stamp.txt'
 if (Test-Path $repair) {
+    $exeStamp = ''
     try {
-        $out = & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $repair 2>&1
-        foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
+        $exeItem = Get-Item -LiteralPath $Exe
+        $exeStamp = "$($exeItem.Length):$($exeItem.LastWriteTimeUtc.Ticks)"
     }
     catch {
-        Write-LauncherLog "repair failed: $($_.Exception.Message)"
+        $exeStamp = ''
+    }
+    $repairStamp = ''
+    if (Test-Path -LiteralPath $repairStampFile) {
+        try { $repairStamp = (Get-Content -LiteralPath $repairStampFile -Raw).Trim() } catch { $repairStamp = '' }
+    }
+    if ($exeStamp -and $repairStamp -eq $exeStamp) {
+        Write-LauncherLog 'repair skipped (Blitz exe unchanged since last repair)'
+    }
+    else {
+        try {
+            $out = & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $repair 2>&1
+            $repairExit = $LASTEXITCODE
+            foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
+            if ($repairExit -eq 0) {
+                if ($exeStamp) {
+                    try { Set-Content -LiteralPath $repairStampFile -Value $exeStamp -Encoding ASCII } catch { $null = $_ }
+                }
+            }
+            else {
+                Write-LauncherLog "WARNING: repair_shortcuts.ps1 exited $repairExit"
+            }
+        }
+        catch {
+            Write-LauncherLog "repair failed: $($_.Exception.Message)"
+        }
     }
 }
 
 # --- clear stale caches when sync_pac.py requested it ---------------------------
+# Cheap precheck mirroring clear_cache.ps1 (marker absent -> exit 0 there):
+# only spawn the powershell child when the marker actually requests a clear.
 $clear = Join-Path $Base 'clear_cache.ps1'
-if (Test-Path $clear) {
+$cacheClearMarker = Join-Path $buildDir '.cache-clear'
+if ((Test-Path $clear) -and (Test-Path -LiteralPath $cacheClearMarker)) {
     try {
         $out = & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $clear 2>&1
+        $clearExit = $LASTEXITCODE
         foreach ($line in $out) { if ($line) { Write-LauncherLog $line } }
+        if ($clearExit -ne 0) {
+            Write-LauncherLog "WARNING: clear_cache.ps1 exited $clearExit"
+            Show-WarningDialog ('Cache clear failed (exit ' + $clearExit + '). Cached ad creatives may still render. Details in build\sync.log.')
+        }
     }
     catch {
         Write-LauncherLog "cache clear failed: $($_.Exception.Message)"
+        Show-WarningDialog 'Cache clear failed. Cached ad creatives may still render. Details in build\sync.log.'
     }
 }
 
@@ -576,8 +663,26 @@ if ($UseLocalProxy) {
     }
     Start-Process -FilePath $Exe -ArgumentList $arguments
     Write-LauncherLog "launched Blitz with local proxy on 127.0.0.1:$listenPort"
-    # No watch_update.py here: its update relaunch path rebuilds and applies a
-    # PAC. Proxy-mode users relaunch through this script after an update.
+    # Watch proxy-mode launches too. The watcher restarts through this
+    # launcher with BLITZ_NOADS_USE_PROXY=1 (watch_update.py restart_blitz),
+    # so the fresh proxy is started by this script before Blitz relaunches
+    # instead of the watcher applying a PAC directly.
+    if (-not $NoWatch) {
+        $watch = Join-Path $Base 'watch_update.py'
+        if ((Test-Path $watch) -and $pythonPath) {
+            $proxyAppLog = Join-Path $env:APPDATA 'Blitz\app.log'
+            $watchLogSize = 0
+            if (Test-Path $proxyAppLog) {
+                $watchLogSize = (Get-Item $proxyAppLog).Length
+            }
+            $watchArgs = (ConvertTo-QuotedArgument $watch) +
+                ' --since-bytes ' + $watchLogSize + ' --proxy-mode'
+            if (-not $NoSessionWatch) { $watchArgs += ' --session' }
+            Start-Process -FilePath $pythonPath `
+                -ArgumentList $watchArgs `
+                -WindowStyle Hidden
+        }
+    }
     return
 }
 

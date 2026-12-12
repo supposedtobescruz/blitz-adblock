@@ -224,6 +224,54 @@ class HostsScriptTests(unittest.TestCase):
         self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
         self.assertEqual(_read_bytes(self.hosts), original)
 
+    def test_apply_with_no_valid_domains_aborts_byte_identical(self) -> None:
+        _write_bytes(
+            self.domains,
+            b"# only invalid entries\n127.0.0.1\nlocalhost\nnot a domain\n",
+        )
+        snapshot = _read_bytes(self.hosts)
+        applied = self._apply()
+        self.assertNotEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertEqual(_read_bytes(self.hosts), snapshot)
+        self.assertEqual(self._backups(), [])
+
+    def _seed_aged_backups(self, count: int) -> list[str]:
+        import time as _time
+
+        os.makedirs(self.base, exist_ok=True)
+        paths = []
+        now = _time.time()
+        for i in range(count):
+            path = os.path.join(
+                self.base, "hosts-backup-20200101-0000%02d-old%d.txt" % (i, i)
+            )
+            _write_bytes(path, b"aged backup %d" % i)
+            stamp = now - (count - i) * 86400
+            os.utime(path, (stamp, stamp))
+            paths.append(path)
+        return paths
+
+    def test_apply_prunes_backups_keeping_newest_five(self) -> None:
+        seeded = self._seed_aged_backups(7)
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        remaining = self._backups()
+        self.assertEqual(len(remaining), 5, remaining)
+        # Newest four seeded dummies plus the fresh backup survive; the three
+        # oldest seeded files (by mtime) are pruned.
+        for path in seeded[:3]:
+            self.assertFalse(os.path.exists(path), path)
+        for path in seeded[3:]:
+            self.assertTrue(os.path.exists(path), path)
+
+    def test_revert_prunes_backups_keeping_newest_five(self) -> None:
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self._seed_aged_backups(7)
+        reverted = self._revert()
+        self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
+        self.assertEqual(len(self._backups()), 5)
+
     def test_touched_scripts_parse_without_errors(self) -> None:
         script = os.path.join(self.tmp, "parse.ps1")
         quoted = ", ".join(

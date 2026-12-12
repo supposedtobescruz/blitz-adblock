@@ -59,6 +59,30 @@ class AssetAndCacheTests(unittest.TestCase):
         self.assertIsNone(cu.select_setup_asset({"assets": []}))
         self.assertIsNone(cu.select_setup_asset({}))
 
+    def test_trusted_asset_host_dot_boundary(self):
+        for good in ("github.com", "objects.githubusercontent.com",
+                     "raw.githubusercontent.com", "api.github.com",
+                     "githubusercontent.com"):
+            self.assertTrue(cu.is_trusted_asset_host(good), good)
+        for bad in ("evilgithub.com", "notgithubusercontent.com",
+                    "github.com.evil.example", "evil-githubusercontent.com",
+                    "githubusercontent.com.evil.example", "", "example.com"):
+            self.assertFalse(cu.is_trusted_asset_host(bad), bad)
+
+    def test_select_setup_asset_rejects_lookalike_host(self):
+        rel = {"tag_name": "v0.2.0", "assets": [
+            {"name": "BlitzNoAds-Setup-0.2.0.exe",
+             "browser_download_url": "https://evilgithub.com/x/BlitzNoAds-Setup-0.2.0.exe",
+             "size": 1},
+            {"name": "BlitzNoAds-Setup-0.2.0.exe",
+             "browser_download_url": "https://objects.githubusercontent.com/x/BlitzNoAds-Setup-0.2.0.exe",
+             "size": 3},
+        ]}
+        picked = cu.select_setup_asset(rel)
+        self.assertEqual(picked["asset_size"], 3)
+        self.assertTrue(picked["asset_url"].startswith(
+            "https://objects.githubusercontent.com/"))
+
     def test_cache_freshness(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "c.json")
@@ -104,6 +128,60 @@ class MainTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(out2.strip())["cached"])
             self.assertEqual(len(calls), 1)
+
+    def test_failed_check_backs_off_without_refetch(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+            def boom():
+                calls.append(1)
+                raise OSError("network down")
+            rc, out, err, cache = self.run_main(td, boom)
+            self.assertEqual(rc, 2)
+            marker = cu.fail_marker_path(cache)
+            self.assertTrue(os.path.exists(marker))
+            # Second launch: backed off, fetch must not run again.
+            rc2, out2, err2, _ = self.run_main(td, boom)
+            self.assertEqual(rc2, 2)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("Traceback", err2)
+            # A marker older than the 6h backoff retries the network.
+            cu.write_cache(marker, {"checked_at": int(_time.time()) - 7 * 3600})
+            rc3, _, _, _ = self.run_main(td, boom)
+            self.assertEqual(rc3, 2)
+            self.assertEqual(len(calls), 2)
+            # A later success clears the failure marker (age it past backoff
+            # again: the rc3 retry refreshed it).
+            cu.write_cache(marker, {"checked_at": int(_time.time()) - 7 * 3600})
+            rc4, _, _, _ = self.run_main(td, lambda: fake_release("v0.1.0"))
+            self.assertEqual(rc4, 0)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_future_failure_marker_is_not_fresh(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            cache = os.path.join(td, "c.json")
+            cu.write_cache(cu.fail_marker_path(cache),
+                           {"checked_at": int(_time.time()) + 10 * 86400})
+            self.assertFalse(cu.failure_fresh(cache))
+
+    def test_future_success_cache_refetches_once_and_rewrites_now(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+            def fetch():
+                calls.append(1)
+                return fake_release("v0.2.0")
+            rc, out, err, cache = self.run_main(td, fetch)
+            self.assertEqual(rc, 10)
+            # Clamp: plant a far-future cache; it must not be trusted or kept.
+            cu.write_cache(cache, {"checked_at": int(_time.time()) + 2 * 86400})
+            rc2, out2, _, _ = self.run_main(td, fetch)
+            self.assertEqual(rc2, 10)
+            self.assertEqual(len(calls), 2)
+            with open(cache, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertLessEqual(saved["checked_at"], int(_time.time()) + 60)
 
     def test_equal_version_no_update_and_fetch_error(self):
         with tempfile.TemporaryDirectory() as td:

@@ -36,6 +36,17 @@ def analyze_lines(lines: list[str], domains) -> dict:
         return verify.analyze(path, domains=domains)
 
 
+def ad_code_fixture(codes, blitz: int = 1) -> list[str]:
+    lines = []
+    for i, code in enumerate(codes):
+        lines.append(request_line(i + 1, "https://ads.example.com/px%d.js" % i))
+        if code is not None:
+            lines.append(error_line(i + 1, code))
+    for i in range(blitz):
+        lines.append(request_line(1000 + i, "https://blitz.gg/app%d.js" % i))
+    return lines
+
+
 def ad_fixture(total: int, failed: int, blitz: int = 1) -> list[str]:
     lines = []
     for i in range(total):
@@ -90,6 +101,43 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(result["ad_total"], 5)
         self.assertEqual(result["ad_failed"], 4)
         self.assertEqual(result["ad_success"], 1)
+        self.assertEqual(verify.classify_result(result), verify.FAIL)
+
+    def test_net_error_zero_is_not_blocked(self):
+        result = analyze_lines(
+            ad_code_fixture([0] * 5), domains={"ads.example.com"})
+        self.assertEqual(result["ad_failed"], 0)
+        self.assertEqual(result["ad_refused"], 0)
+        self.assertEqual(result["ad_success"], 5)
+        self.assertEqual(verify.classify_result(result), verify.FAIL)
+
+    def test_generic_abort_is_not_blocked(self):
+        result = analyze_lines(
+            ad_code_fixture([-2] * 5), domains={"ads.example.com"})
+        self.assertEqual(result["ad_failed"], 0)
+        self.assertEqual(result["ad_success"], 5)
+        self.assertEqual(verify.classify_result(result), verify.FAIL)
+
+    def test_refusal_codes_are_blocked(self):
+        result = analyze_lines(
+            ad_code_fixture([-102, -105, -130, -102, -130]),
+            domains={"ads.example.com"})
+        self.assertEqual(result["ad_failed"], 5)
+        self.assertEqual(result["ad_refused"], 5)
+        self.assertEqual(result["ad_success"], 0)
+        self.assertEqual(verify.classify_result(result), verify.PASS)
+
+    def test_mixed_refusal_and_generic_is_fail(self):
+        result = analyze_lines(
+            ad_code_fixture([-102, -105, -130, -102, -2]),
+            domains={"ads.example.com"})
+        self.assertEqual(result["ad_failed"], 4)
+        self.assertEqual(result["ad_success"], 1)
+        self.assertEqual(verify.classify_result(result), verify.FAIL)
+
+    def test_classify_requires_refused_when_present(self):
+        result = {"ad_total": 5, "ad_failed": 5, "ad_refused": 4,
+                  "ad_success": 1, "blitz_requests": 1}
         self.assertEqual(verify.classify_result(result), verify.FAIL)
 
     def test_tracker_counted_separately(self):

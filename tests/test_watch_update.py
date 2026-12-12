@@ -228,6 +228,71 @@ class BootWindowTests(unittest.TestCase):
         self.assertFalse(closed)
 
 
+class SingletonLockTests(unittest.TestCase):
+    def test_second_instance_lock_is_refused_until_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, "build", ".update-watch.lock")
+            first = watch_update.acquire_singleton_lock(lock)
+            self.assertIsNotNone(first)
+            try:
+                self.assertIsNone(watch_update.acquire_singleton_lock(lock))
+            finally:
+                watch_update.release_singleton_lock(first)
+            third = watch_update.acquire_singleton_lock(lock)
+            self.assertIsNotNone(third)
+            watch_update.release_singleton_lock(third)
+
+    def test_stale_lock_from_dead_pid_is_reclaimed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            os.makedirs(os.path.dirname(lock), exist_ok=True)
+            with open(lock, "w", encoding="utf-8") as fh:
+                fh.write("999999999\n")
+            acquired = watch_update.acquire_singleton_lock(lock)
+            self.assertIsNotNone(acquired)
+            watch_update.release_singleton_lock(acquired)
+
+    def test_main_second_instance_exits_zero_without_running_impl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            held = watch_update.acquire_singleton_lock(lock)
+            self.assertIsNotNone(held)
+            try:
+                with mock.patch.object(watch_update, "WATCH_LOCK", lock), \
+                        mock.patch.object(watch_update, "_main_impl") as impl:
+                    self.assertEqual(watch_update.main(), 0)
+                    impl.assert_not_called()
+            finally:
+                watch_update.release_singleton_lock(held)
+
+
+class NoneVerdictFallbackTests(unittest.TestCase):
+    def test_none_verdict_enters_session_watch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch_log = os.path.join(tmp, "update-watch.log")
+            asar = os.path.join(tmp, "app.asar")
+            app_log = os.path.join(tmp, "app.log")
+            for path in (asar, app_log):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("")
+            argv = [
+                "watch_update.py", "--asar", asar, "--log", app_log,
+                "--session", "--session-max-polls", "1",
+            ]
+            with mock.patch.object(watch_update, "WATCH_LOG", watch_log), \
+                    mock.patch.object(watch_update, "WATCH_LOCK", os.path.join(tmp, "watch.lock")), \
+                    mock.patch.object(watch_update, "installed_version", return_value="1.0.0"), \
+                    mock.patch.object(watch_update, "poll_boot_window", return_value=(None, False)), \
+                    mock.patch.object(watch_update, "session_watch", return_value="timeout") as session_watch, \
+                    mock.patch.object(sys, "argv", argv):
+                rc = watch_update.main()
+            self.assertEqual(rc, 0)
+            session_watch.assert_called_once()
+            kwargs = session_watch.call_args.kwargs
+            self.assertEqual(kwargs["started_version"], "1.0.0")
+            self.assertEqual(kwargs["max_polls"], 1)
+
+
 class DefaultPathTests(unittest.TestCase):
     def test_missing_env_is_absolute_and_not_found(self):
         with mock.patch.dict(os.environ):

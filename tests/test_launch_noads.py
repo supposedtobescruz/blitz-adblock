@@ -436,6 +436,53 @@ class UpdateCheckStaticTests(unittest.TestCase):
         self.assertIn("function Show-ConfirmDialog", source)
         self.assertIn("Show-ConfirmDialog $confirmMessage", source)
 
+    def test_update_download_dot_boundary_and_sha256_wiring(self):
+        source = _read_launcher()
+        self.assertIn(".EndsWith('.github.com')", source)
+        self.assertIn(".EndsWith('.githubusercontent.com')", source)
+        self.assertIn("-eq 'github.com'", source)
+        self.assertIn("-eq 'githubusercontent.com'", source)
+        self.assertNotIn("*github.com", source.replace(".EndsWith('.github.com')", ""))
+        self.assertNotIn("*githubusercontent.com", source)
+        self.assertIn("SHA256SUMS.txt", source)
+        self.assertIn("New-Object System.Uri($assetUri, 'SHA256SUMS.txt')", source)
+        self.assertIn("Get-FileHash -LiteralPath $dest -Algorithm SHA256", source)
+        self.assertIn("SHA256 mismatch", source)
+        self.assertIn("could not fetch SHA256SUMS.txt", source)
+        self.assertIn("no SHA256SUMS.txt entry", source)
+        # Integrity verification must precede the RunAs install spawn.
+        self.assertLess(
+            source.index("SHA256 mismatch"), source.index("Start-Process $dest -Verb RunAs")
+        )
+
+    def test_cache_clear_marker_precheck_and_exitcode_wiring(self):
+        source = _read_launcher()
+        self.assertIn("$cacheClearMarker = Join-Path $buildDir '.cache-clear'", source)
+        marker_check = source.index("(Test-Path -LiteralPath $cacheClearMarker)")
+        clear_spawn = source.index("-File $clear 2>&1")
+        self.assertLess(marker_check, clear_spawn)
+        self.assertIn("$clearExit = $LASTEXITCODE", source)
+        self.assertIn("if ($clearExit -ne 0)", source)
+        self.assertIn("Show-WarningDialog ('Cache clear failed (exit '", source)
+
+    def test_repair_throttle_stamp_and_exitcode_wiring(self):
+        source = _read_launcher()
+        self.assertIn(".repair-stamp.txt", source)
+        self.assertIn("repair skipped (Blitz exe unchanged since last repair)", source)
+        self.assertIn("$repairExit = $LASTEXITCODE", source)
+        self.assertIn("LastWriteTimeUtc.Ticks", source)
+        # Stamp is written only after a successful repair spawn.
+        self.assertLess(
+            source.index("$repairExit = $LASTEXITCODE"),
+            source.index("Set-Content -LiteralPath $repairStampFile"),
+        )
+
+    def test_proxy_mode_env_and_watcher_wiring(self):
+        source = _read_launcher()
+        self.assertIn("$env:BLITZ_NOADS_USE_PROXY -eq '1'", source)
+        self.assertIn("$UseLocalProxy = $true", source)
+        self.assertIn("--proxy-mode", source)
+
 
 if __name__ == "__main__":
     unittest.main()

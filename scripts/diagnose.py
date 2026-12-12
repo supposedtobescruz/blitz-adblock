@@ -85,6 +85,24 @@ def command_line_has_proxy_switch_value(command_line: str, switch: str) -> bool:
     return re.search(pattern, command_line, re.IGNORECASE) is not None
 
 
+_URL_RE = re.compile(r"https?://[^\s\"'<>\)\]]+", re.IGNORECASE)
+_USERS_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/ \t\"']+", re.IGNORECASE)
+
+
+def redact_output(text: str) -> str:
+    """Make report text paste-safe: hide the user profile segment and URLs.
+
+    A ``C:\\Users\\<name>`` prefix (or the actual home directory) becomes
+    ``%USERPROFILE%`` and every http(s) URL is replaced wholesale, so neither
+    a username nor a URL host/path/query can leak into a pasted report.
+    """
+    home = os.path.expanduser("~")
+    if home and os.path.basename(home):
+        text = re.sub(re.escape(home), "%USERPROFILE%", text, flags=re.IGNORECASE)
+    text = _USERS_RE.sub("%USERPROFILE%", text)
+    return _URL_RE.sub("<url-redacted>", text)
+
+
 def _short_error(exc: BaseException) -> str:
     text = ("%s: %s" % (type(exc).__name__, exc)).replace("\r", " ").replace("\n", " ")
     return text[:200]
@@ -347,9 +365,9 @@ def collect_logs(build_dir: str) -> list[str]:
         if not tail:
             lines.append("  %s (empty)" % path)
             continue
-        lines.append("  %s (last %d lines):" % (path, len(tail)))
+        lines.append("  %s (last %d lines):" % (redact_output(path), len(tail)))
         for line in tail:
-            lines.append("    " + line)
+            lines.append("    " + redact_output(line))
     return lines
 
 
@@ -390,7 +408,7 @@ def main() -> int:
         if index:
             out.append("")
         out.extend(section)
-    print("\n".join(out))
+    print(redact_output("\n".join(out)))
     return 0
 
 

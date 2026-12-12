@@ -68,8 +68,15 @@ def blitz_version(asar_path: str) -> str:
 
 
 def file_digest(path: str) -> str:
+    # Streamed in chunks: app.asar is far too large to hold in memory whole.
+    digest = hashlib.sha256()
     with open(path, "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def artifacts_match(out_dir: str, expected_url: str) -> bool:

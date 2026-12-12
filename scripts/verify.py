@@ -39,6 +39,12 @@ NETLOG = os.path.join(ROOT, "verify-netlog.json")
 
 MIN_AD = 5
 
+# Chromium net_error codes that mean the dead-end proxy refused the request:
+# -102 ERR_CONNECTION_REFUSED, -105 ERR_NAME_NOT_RESOLVED (PAC dead proxy
+# host resolution path), -130 ERR_PROXY_CONNECTION_FAILED. Only these count
+# as blocked; 0 and generic aborts (e.g. -2 ERR_FAILED) must not PASS a run.
+BLOCKED_NET_ERRORS = frozenset({-102, -105, -130})
+
 TRACKER_SUFFIXES = (
     "google-analytics.com",
     "googletagmanager.com",
@@ -153,7 +159,7 @@ def analyze(path: str, domains=None) -> dict:
         if m_id and m_url:
             ids[m_id.group(1)] = m_url.group(1)
 
-    ad_102 = blitz = tracker = 0
+    ad_refused = blitz = tracker = 0
     ad_failing_ids = set()
     ad_ids = {}
     for src_id, url in ids.items():
@@ -176,25 +182,29 @@ def analyze(path: str, domains=None) -> dict:
             continue
         src_id = m.group(1)
         e = re.search(r'"net_error":(-?\d+)', line)
-        if e and src_id in ad_ids:
+        if e and src_id in ad_ids and int(e.group(1)) in BLOCKED_NET_ERRORS:
             ad_failing_ids.add(src_id)
-            if e.group(1) in ("-102", "-130", "-105"):
-                ad_102 += 1
 
+    ad_refused = len(ad_failing_ids)
     ad_success = len(ad_ids) - len(ad_failing_ids)
     return {"ad_total": len(ad_ids), "ad_failed": len(ad_failing_ids),
-            "ad_refused": ad_102, "ad_success": ad_success, "blitz_requests": blitz,
+            "ad_refused": ad_refused, "ad_success": ad_success, "blitz_requests": blitz,
             "tracker_success": tracker}
 
 
 def classify_result(result: dict, min_ad: int = MIN_AD) -> str:
-    """Pure three-state classification used by main and the tests."""
+    """Pure three-state classification used by main and the tests.
+
+    PASS needs every ad request refused by the proxy. ``ad_refused`` (the
+    refusal-code count from analyze()) is authoritative when present;
+    results without it fall back to ``ad_failed`` for backward compatibility.
+    """
     total = int(result.get("ad_total", 0))
-    failed = int(result.get("ad_failed", 0))
+    refused = int(result.get("ad_refused", result.get("ad_failed", 0)))
     blitz = int(result.get("blitz_requests", 0))
     if total < min_ad:
         return INCONCLUSIVE
-    if failed == total and blitz > 0:
+    if refused == total and blitz > 0:
         return PASS
     return FAIL
 

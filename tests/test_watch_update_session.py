@@ -425,6 +425,73 @@ class MainProcessesInfoTests(unittest.TestCase):
         self.assertEqual(self._run_info("NONE"), [])
 
 
+class ProxyModeDecisionTests(unittest.TestCase):
+    """A proxy-server instance is already filtered, like a PAC instance."""
+
+    def test_proxy_server_instance_needs_no_restart(self):
+        self.assertEqual(
+            watch_update.decide_on_processes(
+                version_changed=True,
+                processes=[{"pid": 1, "has_pac": False, "has_proxy_server": True, "age_seconds": 20}],
+                grace_seconds=GRACE,
+            ),
+            "none",
+        )
+        self.assertEqual(
+            watch_update.decide_on_version_change(
+                version_changed=True, has_pac=False, has_proxy_server=True,
+                process_age_seconds=20, grace_seconds=GRACE,
+            ),
+            "none",
+        )
+
+    def test_young_instance_without_either_switch_restarts(self):
+        self.assertEqual(
+            watch_update.decide_on_processes(
+                version_changed=True,
+                processes=[{"pid": 1, "has_pac": False, "has_proxy_server": False, "age_seconds": 20}],
+                grace_seconds=GRACE,
+            ),
+            "restart",
+        )
+
+    def test_main_processes_info_parses_server_flag(self):
+        now = time.time()
+        young = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 20))
+        stdout = "PID: 222\nCREATED: %s\nPAC: False\nSERVER: True\n---\n" % young
+        proc = mock.Mock(returncode=0, stdout=stdout)
+        with mock.patch.object(watch_update, "shutil") as shutil_mock:
+            shutil_mock.which.return_value = "powershell"
+            with mock.patch.object(watch_update.subprocess, "run", return_value=proc):
+                infos = watch_update.main_processes_info()
+        self.assertEqual(len(infos), 1)
+        self.assertTrue(infos[0]["has_proxy_server"])
+        self.assertFalse(infos[0]["has_pac"])
+
+
+class RestartBlitzTests(unittest.TestCase):
+    def test_proxy_mode_restarts_via_launcher_with_env(self):
+        with mock.patch.object(watch_update.subprocess, "Popen") as popen:
+            ok = watch_update.launch_via_launcher(proxy_mode=True)
+        self.assertTrue(ok)
+        args, kwargs = popen.call_args
+        self.assertIn("launch_noads.ps1", args[0][-1])
+        self.assertEqual(kwargs["env"]["BLITZ_NOADS_USE_PROXY"], "1")
+
+    def test_pac_mode_restart_uses_direct_launch(self):
+        with mock.patch.object(watch_update, "launch_with_pac") as direct, \
+                mock.patch.object(watch_update.subprocess, "Popen") as popen:
+            watch_update.restart_blitz(proxy_mode=False)
+        direct.assert_called_once()
+        popen.assert_not_called()
+
+    def test_proxy_mode_falls_back_to_direct_on_launcher_failure(self):
+        with mock.patch.object(watch_update, "launch_via_launcher", return_value=False), \
+                mock.patch.object(watch_update, "launch_with_pac") as direct:
+            watch_update.restart_blitz(proxy_mode=True)
+        direct.assert_called_once()
+
+
 class CimSnippetTests(unittest.TestCase):
     def test_created_stamp_is_invariant_iso(self):
         self.assertIn("InvariantCulture", watch_update.PS_MAIN_PROCESS)

@@ -111,6 +111,32 @@ class ClearCacheTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(os.path.join(moved, name)), name)
         self.assertFalse(os.path.exists(self.marker))
 
+    def test_successful_clear_prunes_backups_keeping_newest_two(self):
+        import time as _time
+
+        os.makedirs(os.path.dirname(self.marker))
+        with open(self.marker, "w", encoding="utf-8") as fh:
+            fh.write("version 1.2.3 -> 1.2.4")
+        seeded = []
+        now = _time.time()
+        for i, age_days in enumerate((3, 2, 1)):
+            path = os.path.join(self.backup, "cache-backup-20200101-00000%d" % i)
+            os.makedirs(path)
+            with open(os.path.join(path, "sentinel.txt"), "w", encoding="utf-8") as fh:
+                fh.write("old")
+            stamp = now - age_days * 86400
+            os.utime(path, (stamp, stamp))
+            seeded.append(path)
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        remaining = sorted(os.listdir(self.backup))
+        self.assertEqual(len(remaining), 2, remaining)
+        # Newest seeded backup (1 day old) survives next to the fresh one;
+        # the two older seeded backups are pruned.
+        self.assertIn(os.path.basename(seeded[2]), remaining)
+        self.assertFalse(os.path.exists(seeded[0]))
+        self.assertFalse(os.path.exists(seeded[1]))
+
     def test_blocked_backup_dest_retains_marker_and_exits_nonzero(self):
         if os.name != "nt":
             self.skipTest("directory handles are Windows-specific")

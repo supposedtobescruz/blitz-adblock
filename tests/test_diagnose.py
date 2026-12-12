@@ -381,6 +381,54 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("no Blitz main process running", buffer.getvalue())
 
 
+class RedactionTests(unittest.TestCase):
+    def test_redact_strips_username_and_url(self):
+        text = (
+            r"failed at C:\Users\secretuser99\AppData\Local\Blitz\app.log "
+            "see https://tracker.example.net/px.gif?sig=TOPSECRET&u=1 done"
+        )
+        out = diagnose.redact_output(text)
+        self.assertNotIn("secretuser99", out)
+        self.assertNotIn("tracker.example.net", out)
+        self.assertNotIn("TOPSECRET", out)
+        self.assertNotIn("px.gif", out)
+        self.assertIn("%USERPROFILE%", out)
+        self.assertIn("<url-redacted>", out)
+
+    def test_main_output_has_no_username_or_url_from_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = os.path.join(tmp, "build")
+            os.makedirs(build)
+            asar = os.path.join(tmp, "app.asar")
+            build_asar(asar, "1.2.3")
+            exe = os.path.join(tmp, "Blitz.exe")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write("exe")
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8") as fh:
+                fh.write("ads.example.com\n")
+            with open(os.path.join(build, "sync.log"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    r"open C:\Users\secretuser99\AppData\sync.log failed "
+                    "https://ads.example.net/track?token=TOPSECRET\n"
+                )
+            argv = [
+                "diagnose.py", "--build-dir", build, "--domains", domains,
+                "--asar", asar, "--exe", exe,
+            ]
+            buffer = io.StringIO()
+            with mock.patch.object(diagnose, "query_main_process", return_value="NONE"):
+                with mock.patch.object(sys, "argv", argv):
+                    with contextlib.redirect_stdout(buffer):
+                        code = diagnose.main()
+            self.assertEqual(code, 0)
+            out = buffer.getvalue()
+            self.assertNotIn("secretuser99", out)
+            self.assertNotIn("ads.example.net", out)
+            self.assertNotIn("TOPSECRET", out)
+            self.assertIn("%USERPROFILE%", out)
+
+
 class TailLinesTests(unittest.TestCase):
     def test_large_file_reads_only_the_tail(self):
         with tempfile.TemporaryDirectory() as tmp:

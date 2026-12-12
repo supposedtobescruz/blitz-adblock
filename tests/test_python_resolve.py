@@ -49,6 +49,7 @@ def _resolve(
     timeout: int = 60,
     env: dict | None = None,
     candidates: list[str] | None = None,
+    probe_timeout_ms: int | None = None,
 ) -> str | None:
     """Call Get-BlitzPython in a fresh powershell; None when it returns $null."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -58,6 +59,8 @@ def _resolve(
             candidate_arg = " -Candidates @(" + ", ".join(
                 _ps_quote(candidate) for candidate in candidates
             ) + ")"
+        if probe_timeout_ms is not None:
+            candidate_arg += " -ProbeTimeoutMs %d" % probe_timeout_ms
         body = (
             "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\n"
             ". " + _ps_quote(RESOLVER) + "\n"
@@ -130,6 +133,7 @@ class ResolvePythonTests(unittest.TestCase):
                 [
                     "@echo off",
                     "chcp 65001 >nul",
+                    "echo (3, 11, 0, 'final', 0)",
                     "echo %~dp0python.exe",
                     "exit /b 0",
                 ],
@@ -160,6 +164,71 @@ class ResolvePythonTests(unittest.TestCase):
             again = _resolve(cache, env=env, candidates=["python"])
             self.assertEqual(again, found)
             self.assertTrue(os.path.isfile(cache_file))
+    def test_old_version_candidate_rejected_and_never_cached(self):
+        real = self._real_python()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "oldbin")
+            _write_stub(
+                fake_bin,
+                [
+                    "@echo off",
+                    "echo (3, 8, 10, 'final', 0)",
+                    "echo %~dp0python.exe",
+                    "exit /b 0",
+                ],
+            )
+            with open(os.path.join(fake_bin, "python.exe"), "wb"):
+                pass
+            cache = os.path.join(tmp, "cache")
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(
+                [fake_bin, os.path.dirname(real), env.get("PATH", "")]
+            )
+            found = _resolve(cache, env=env, candidates=["python"])
+            self.assertIsNotNone(found)
+            self.assertEqual(_canonical(found), _canonical(real))
+            with open(os.path.join(cache, "python-path.txt"), encoding="utf-8-sig") as fh:
+                self.assertEqual(_canonical(fh.read().strip()), _canonical(real))
+
+    def test_sleeping_candidate_times_out_and_real_python_found(self):
+        import time as _time
+
+        real = self._real_python()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "slowbin")
+            _write_stub(
+                fake_bin,
+                [
+                    "@echo off",
+                    "ping -n 12 127.0.0.1 >nul",
+                    "echo (3, 11, 0, 'final', 0)",
+                    "echo %~dp0python.exe",
+                    "exit /b 0",
+                ],
+            )
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(
+                [fake_bin, os.path.dirname(real), env.get("PATH", "")]
+            )
+            started = _time.monotonic()
+            found = _resolve(
+                os.path.join(tmp, "cache"), env=env, candidates=["python"],
+                probe_timeout_ms=1000,
+            )
+            elapsed = _time.monotonic() - started
+        self.assertIsNotNone(found)
+        self.assertEqual(_canonical(found), _canonical(real))
+        self.assertLess(elapsed, 30)
+
+    def test_probe_uses_bounded_process_execution(self):
+        with open(RESOLVER, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("Diagnostics.Process", source)
+        self.assertIn("WaitForExit($TimeoutMs)", source)
+        self.assertIn(".Kill()", source)
+        self.assertIn("sys.version_info", source)
+        self.assertIn("$minor -ge 9", source)
+
     def test_poisoned_cache_falls_back_to_real_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = os.path.join(tmp, "cache")

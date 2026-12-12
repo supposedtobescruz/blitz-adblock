@@ -196,13 +196,13 @@ namespace BlitzNoAds
                     StringComparison.Ordinal))
             {
                 Log("kill-switch set; launching " + realPath + " unchanged");
-                return SpawnOrFail(realPath, originalArgs, originalArgs, sourcePath);
+                return SpawnOrFail(realPath, originalArgs, sourcePath);
             }
 
             if (HasTypeSwitch(originalArgs))
             {
                 Log("child process launch; forwarding unchanged");
-                return SpawnOrFail(realPath, originalArgs, originalArgs, sourcePath);
+                return SpawnOrFail(realPath, originalArgs, sourcePath);
             }
 
             List<string> launchArgs = new List<string>(originalArgs);
@@ -221,7 +221,7 @@ namespace BlitzNoAds
 
             Log("launching " + realPath + " with " +
                 launchArgs.Count.ToString(CultureInfo.InvariantCulture) + " argument(s)");
-            return SpawnOrFail(realPath, launchArgs, originalArgs, sourcePath);
+            return SpawnOrFail(realPath, launchArgs, sourcePath);
         }
 
         private static string BuildInjection(WrapperConfig config)
@@ -308,7 +308,6 @@ namespace BlitzNoAds
         private static int SpawnOrFail(
             string realPath,
             List<string> launchArgs,
-            List<string> fallbackArgs,
             string sourcePath)
         {
             try

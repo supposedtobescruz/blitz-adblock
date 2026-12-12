@@ -128,6 +128,18 @@ def main() -> int:
 
     asar = os.path.abspath(args.asar)
     backup = args.backup or asar + ".backup"
+    # Live-install gate: --apply/--restore overwrite the real app.asar, so
+    # they require an explicit opt-in env var. Refuse before any read/build
+    # or write when it is not set to exactly "1".
+    if (args.apply or args.restore) and os.environ.get(
+        "BLITZ_NOADS_ALLOW_ASAR_APPLY"
+    ) != "1":
+        print(
+            "refusing to modify a live install: set "
+            "BLITZ_NOADS_ALLOW_ASAR_APPLY=1 to allow --apply/--restore",
+            file=sys.stderr,
+        )
+        return 2
     if not os.path.exists(backup) and not args.restore:
         raise SystemExit("backup missing: %s (create one before patching)" % backup)
 

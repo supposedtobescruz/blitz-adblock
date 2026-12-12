@@ -48,6 +48,7 @@ from logutil import rotate_log  # noqa: E402
 PAC_URL = os.path.join(ROOT, "build", "blitz-pac-url.txt")
 STATE = os.path.join(ROOT, "build", ".state.json")
 WATCH_LOG = os.path.join(ROOT, "build", "update-watch.log")
+WATCH_LOCK = os.path.join(ROOT, "build", ".update-watch.lock")
 
 
 def _env_path(env_name: str, *parts: str) -> str:
@@ -89,6 +90,7 @@ foreach ($p in $procs) {
     Write-Output ('PID: ' + $p.ProcessId)
     Write-Output ('CREATED: ' + $p.CreationDate.ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))
     Write-Output ('PAC: ' + [bool]($p.CommandLine -match '--proxy-pac-url=(?:"[^"]+"|[^\s"]+)'))
+    Write-Output ('SERVER: ' + [bool]($p.CommandLine -match '--proxy-server=(?:"[^"]+"|[^\s"]+)'))
     Write-Output '---'
 }
 """
@@ -100,6 +102,78 @@ def log(message: str) -> None:
         os.makedirs(os.path.dirname(WATCH_LOG), exist_ok=True)
         with open(WATCH_LOG, "a", encoding="utf-8") as fh:
             fh.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except OSError:
+        pass
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+    return True
+
+
+def acquire_singleton_lock(lock_path: str) -> str | None:
+    """Create ``lock_path`` exclusively and stamp our pid into it.
+
+    Returns the path when this process owns the lock, or None when a live
+    watcher already holds it (the caller then exits 0 silently). A lock whose
+    recorded pid is dead is stale (crashed/killed watcher): it is removed and
+    creation retried once.
+    """
+    parent = os.path.dirname(os.path.abspath(lock_path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError:
+        return None
+    for _attempt in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            recorded = None
+            try:
+                with open(lock_path, encoding="utf-8", errors="replace") as fh:
+                    recorded = fh.readline().strip()
+            except OSError:
+                recorded = None
+            if recorded and _pid_alive(recorded):
+                return None
+            try:
+                os.remove(lock_path)
+            except OSError:
+                return None
+            continue
+        except OSError:
+            return None
+        try:
+            os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+        return lock_path
+    return None
+
+
+def release_singleton_lock(lock_path: str | None) -> None:
+    if not lock_path:
+        return
+    try:
+        with open(lock_path, encoding="utf-8", errors="replace") as fh:
+            recorded = fh.readline().strip()
+        if recorded == str(os.getpid()):
+            os.remove(lock_path)
     except OSError:
         pass
 
@@ -284,6 +358,60 @@ def launch_with_pac() -> None:
     log("relaunched Blitz with fresh PAC")
 
 
+def launch_via_launcher(proxy_mode: bool = False) -> bool:
+    """Restart Blitz through launch_noads.ps1 instead of launching it here.
+
+    Proxy-mode restarts must go through the launcher: only it starts a fresh
+    local proxy, records its port, and only then launches Blitz. The mode is
+    carried by env BLITZ_NOADS_USE_PROXY=1, which the launcher honors as if
+    -UseLocalProxy had been passed (a watcher restart cannot pass switches
+    the user originally used). PAC mode simply clears that variable.
+    """
+    script = os.path.join(HERE, "launch_noads.ps1")
+    if not os.path.exists(script):
+        log("launcher missing, cannot restart via launcher: %s" % script)
+        return False
+    env = dict(os.environ)
+    if proxy_mode:
+        env["BLITZ_NOADS_USE_PROXY"] = "1"
+    else:
+        env.pop("BLITZ_NOADS_USE_PROXY", None)
+    try:
+        subprocess.Popen(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "RemoteSigned",
+                "-File", script,
+            ],
+            env=env,
+            close_fds=True,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+    except OSError as exc:
+        log("launcher restart failed: %s" % exc)
+        return False
+    log(
+        "restarted Blitz via launcher (%s mode)"
+        % ("proxy" if proxy_mode else "PAC")
+    )
+    return True
+
+
+def restart_blitz(proxy_mode: bool = False) -> None:
+    """Restart after an update, preserving the launch mode.
+
+    Proxy mode goes through the launcher (see launch_via_launcher); PAC
+    mode keeps the direct relaunch. Limitation, honestly: a watcher spawned
+    by that nested launcher launch hits the singleton lock while this
+    watcher is still finishing and exits, so update protection for the
+    relaunched instance resumes at the next launcher click.
+    """
+    if proxy_mode and launch_via_launcher(proxy_mode=True):
+        return
+    if proxy_mode:
+        log("WARNING: proxy-mode launcher restart failed; falling back to PAC relaunch")
+    launch_with_pac()
+
+
 def process_age_seconds(created: str, now: float | None = None) -> float | None:
     """Age of a process from the CREATED stamp, or None.
 
@@ -316,7 +444,12 @@ def summarize_main_processes(infos: list[dict]) -> dict | None:
     """
     if not infos:
         return None
-    pacless = [info for info in infos if info.get("has_pac") is False]
+    # An instance is unprotected only when it has neither the PAC nor a
+    # proxy-server switch; a live proxy-server instance is already filtered.
+    pacless = [
+        info for info in infos
+        if info.get("has_pac") is False and info.get("has_proxy_server") is not True
+    ]
     if pacless:
         def _age_key(info: dict) -> float:
             age = info.get("age_seconds")
@@ -326,13 +459,18 @@ def summarize_main_processes(infos: list[dict]) -> dict | None:
         return {
             "pid": chosen.get("pid"),
             "has_pac": False,
+            "has_proxy_server": chosen.get("has_proxy_server"),
             "age_seconds": chosen.get("age_seconds"),
         }
-    if any(info.get("has_pac") is None for info in infos):
+    if any(
+        info.get("has_pac") is None and info.get("has_proxy_server") is not True
+        for info in infos
+    ):
         first = infos[0]
         return {
             "pid": first.get("pid"),
             "has_pac": None,
+            "has_proxy_server": first.get("has_proxy_server"),
             "age_seconds": first.get("age_seconds"),
         }
     ages = [info.get("age_seconds") for info in infos if info.get("age_seconds") is not None]
@@ -375,6 +513,7 @@ def main_processes_info() -> list[dict]:
         {
             "pid": info.get("pid"),
             "has_pac": info.get("has_pac"),
+            "has_proxy_server": info.get("has_proxy_server"),
             "age_seconds": process_age_seconds(info.get("created", "")),
         }
         for info in parsed
@@ -396,6 +535,7 @@ def decide_on_version_change(
     has_pac: bool | None,
     process_age_seconds: float | None,
     grace_seconds: float,
+    has_proxy_server: bool | None = None,
 ) -> str:
     """Decide what to do when the installed version changed mid-session.
 
@@ -413,7 +553,7 @@ def decide_on_version_change(
     """
     if not version_changed:
         return "none"
-    if has_pac is True:
+    if has_pac is True or has_proxy_server is True:
         return "none"
     if has_pac is False:
         if process_age_seconds is not None and process_age_seconds < grace_seconds:
@@ -441,14 +581,20 @@ def decide_on_processes(
         return "none"
     if not processes:
         return "defer"
-    pacless = [p for p in processes if p.get("has_pac") is False]
+    pacless = [
+        p for p in processes
+        if p.get("has_pac") is False and p.get("has_proxy_server") is not True
+    ]
     if pacless:
         for process in pacless:
             age = process.get("age_seconds")
             if age is not None and age < grace_seconds:
                 return "restart"
         return "defer"
-    if any(p.get("has_pac") is None for p in processes):
+    if any(
+        p.get("has_pac") is None and p.get("has_proxy_server") is not True
+        for p in processes
+    ):
         return "defer"
     return "none"
 
@@ -499,6 +645,7 @@ def session_watch(
                     has_pac=info.get("has_pac"),
                     process_age_seconds=info.get("age_seconds"),
                     grace_seconds=grace_seconds,
+                    has_proxy_server=info.get("has_proxy_server"),
                 )
             if decision == "restart":
                 log_fn(
@@ -529,7 +676,7 @@ def session_watch(
     return "timeout"
 
 
-def main() -> int:
+def _main_impl() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--asar", default=None)
     ap.add_argument("--log", default=None)
@@ -543,6 +690,7 @@ def main() -> int:
     ap.add_argument("--session-max-seconds", type=int, default=28800)
     ap.add_argument("--session-max-polls", type=int, default=None)
     ap.add_argument("--session-grace", type=int, default=600)
+    ap.add_argument("--proxy-mode", action="store_true")
     ap.add_argument("--disable", action="store_true")
     args = ap.parse_args()
 
@@ -585,12 +733,14 @@ def main() -> int:
 
     if verdict != "update":
         log("no pending update (%s), exiting" % (verdict or "no verdict"))
-        if verdict == "none" and args.session:
+        if verdict in ("none", None) and args.session:
             # Blitz checks for updates hourly. Keep watching the version for the
             # rest of the session, but only a freshly relaunched PAC-less
-            # process is restarted (see decide_on_version_change). A missing
-            # verdict is deliberately not handled: a broken launch should not
-            # be babysat.
+            # process is restarted (see decide_on_version_change). A None
+            # verdict (boot window expired undecided while Blitz stayed
+            # alive; the app-closed case already returned above) falls back
+            # to this same version-only polling instead of silently dropping
+            # protection when the updater log wording changes.
             max_polls = args.session_max_polls
             if max_polls is None:
                 max_polls = max(
@@ -607,7 +757,7 @@ def main() -> int:
                 sync_fn=sync_pac,
                 clear_cache_fn=clear_cache,
                 stop_fn=stop_blitz,
-                launch_fn=launch_with_pac,
+                launch_fn=lambda: restart_blitz(proxy_mode=args.proxy_mode),
                 log_fn=log,
                 poll_seconds=args.session_poll,
                 max_polls=max_polls,
@@ -651,8 +801,20 @@ def main() -> int:
     time.sleep(10)
     if blitz_pids():
         stop_blitz()
-    launch_with_pac()
+    restart_blitz(proxy_mode=args.proxy_mode)
     return 0
+
+
+def main() -> int:
+    # Singleton: repeated launcher invocations must not spawn overlapping
+    # watchers. A second instance exits 0 silently (no log line, no work).
+    lock_path = acquire_singleton_lock(WATCH_LOCK)
+    if lock_path is None:
+        return 0
+    try:
+        return _main_impl()
+    finally:
+        release_singleton_lock(lock_path)
 
 
 if __name__ == "__main__":

@@ -106,7 +106,31 @@ function Set-HostsFileContent {
     if ($Lines.Count -gt 0) {
         $text += $NewLine
     }
-    [System.IO.File]::WriteAllText($Path, $text, $Encoding)
+    # Atomic write: stage beside the target, then replace/move over it in one
+    # filesystem operation so an interrupted write never truncates hosts.
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $dir = [System.IO.Path]::GetDirectoryName($fullPath)
+    $tempPath = Join-Path $dir ('.' + [System.IO.Path]::GetFileName($fullPath) + '.' +
+        $PID + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $replaceBackup = $tempPath + '.bak'
+    try {
+        [System.IO.File]::WriteAllText($tempPath, $text, $Encoding)
+        if ([System.IO.File]::Exists($fullPath)) {
+            # File.Replace needs a real backup path from PowerShell ($null fails
+            # binding); it is deleted below, leaving the replaced target only.
+            [System.IO.File]::Replace($tempPath, $fullPath, $replaceBackup)
+            Remove-Item -LiteralPath $replaceBackup -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            [System.IO.File]::Move($tempPath, $fullPath)
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
 }
 
 function New-HostsBackup {
@@ -122,6 +146,27 @@ function New-HostsBackup {
     # and a collision should fail loudly instead of clobbering an older backup.
     [System.IO.File]::Copy($Path, $destination, $false)
     return $destination
+}
+
+function Remove-OldHostsBackup {
+    param(
+        [string]$Base,
+        [int]$Keep = 5
+    )
+
+    # Keep only the newest backups; pruning is best-effort after a successful
+    # new backup + write and must never fail the operation itself.
+    try {
+        $items = @(Get-ChildItem -LiteralPath $Base -Filter 'hosts-backup-*.txt' -File -ErrorAction SilentlyContinue |
+            Sort-Object -Property @{ Expression = 'LastWriteTime'; Descending = $true }, @{ Expression = 'Name'; Descending = $true })
+        if ($items.Count -le $Keep) { return }
+        foreach ($item in $items[$Keep..($items.Count - 1)]) {
+            Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    catch {
+        Write-Verbose "Could not prune hosts backups in $Base : $($_.Exception.Message)"
+    }
 }
 
 try {
@@ -160,6 +205,7 @@ try {
     $backup = New-HostsBackup -Path $HostsPath -Base $Base
 
     Set-HostsFileContent -Path $HostsPath -Lines $kept -Encoding $hosts.Encoding -NewLine $hosts.NewLine
+    Remove-OldHostsBackup -Base $Base -Keep 5
 
     $isSystemHosts = $false
 try { $isSystemHosts = ([System.IO.Path]::GetFullPath($HostsPath) -ieq [System.IO.Path]::GetFullPath($defaultHostsPath)) } catch { $isSystemHosts = ($HostsPath -eq $defaultHostsPath) }

@@ -88,6 +88,55 @@ class MakePacParityTests(unittest.TestCase):
                 )
             self._assert_parity(domains)
 
+    def test_synthetic_overlapping_exception_and_exact_parity(self):
+        # Longest-match case the early-return bug got wrong: for
+        # host.a.example.com the exact rule a.example.com (3 labels) beats the
+        # exception !example.com (2 labels), so the registrable domain keeps
+        # all four labels. Both generators must agree on synthetic PSL data,
+        # so the scripts are copied into a temp tree with a tiny PSL file.
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = os.path.join(tmp, "tree")
+            scripts_dir = os.path.join(tree, "scripts")
+            data_dir = os.path.join(tree, "data")
+            os.makedirs(scripts_dir)
+            os.makedirs(data_dir)
+            for name in ("make_pac.py", "make_pac.ps1"):
+                with open(os.path.join(os.path.dirname(PY_SCRIPT), name), "rb") as fh:
+                    payload = fh.read()
+                with open(os.path.join(scripts_dir, name), "wb") as fh:
+                    fh.write(payload)
+            with open(os.path.join(data_dir, "public_suffix_list.dat"), "w", encoding="utf-8") as fh:
+                fh.write("a.example.com\n!example.com\norg\n")
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8") as fh:
+                fh.write("host.a.example.com\nwww.example.org\n")
+            py_dir = os.path.join(tmp, "py")
+            ps_dir = os.path.join(tmp, "ps")
+            os.makedirs(py_dir)
+            os.makedirs(ps_dir)
+            py = subprocess.run(
+                [sys.executable, os.path.join(scripts_dir, "make_pac.py"),
+                 "-d", domains, "-o", py_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(py.returncode, 0, py.stderr)
+            ps = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", os.path.join(scripts_dir, "make_pac.ps1"),
+                 "-Domains", domains, "-Out", ps_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(ps.returncode, 0, ps.stderr)
+            for name in OUTPUTS:
+                with self.subTest(file=name):
+                    self.assertEqual(
+                        _digest(os.path.join(py_dir, name)),
+                        _digest(os.path.join(ps_dir, name)),
+                        "%s differs on synthetic overlapping rules" % name,
+                    )
+            with open(os.path.join(ps_dir, "blitz-min.pac"), encoding="utf-8") as fh:
+                self.assertIn(r"host\.a\.example\.com", fh.read())
+
     def test_ip_literal_rejected_by_both(self):
         with tempfile.TemporaryDirectory() as tmp:
             domains = os.path.join(tmp, "domains.txt")

@@ -53,5 +53,21 @@ if ($failed -gt 0) {
 }
 
 if (Test-Path $Marker) { Remove-Item $Marker -Force }
+
+# Keep only the newest two cache backups; pruning is best-effort after a
+# successful clear and must not turn that success into a failure.
+try {
+    $backups = @(Get-ChildItem -LiteralPath $BackupDir -Directory -Filter 'cache-backup-*' -ErrorAction SilentlyContinue |
+        Sort-Object -Property @{ Expression = 'LastWriteTime'; Descending = $true }, @{ Expression = 'Name'; Descending = $true })
+    if ($backups.Count -gt 2) {
+        foreach ($old in $backups[2..($backups.Count - 1)]) {
+            Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+catch {
+    Write-Host "could not prune cache backups: $($_.Exception.Message)"
+}
+
 Write-Host "cleared $moved folder(s), backup: $backup"
 exit 0
