@@ -82,7 +82,9 @@ load and frame-time spikes. This project targets that Blitz traffic only.
 
 1. Download the latest `BlitzNoAds-Setup-<version>.exe` from the
    [Releases](https://github.com/supposedtobescruz/blitz-adblock/releases)
-   page and double-click it. Accept the UAC prompt — the installer
+   page and double-click it. (`BlitzNoAdsWrapper.exe` among the release
+   assets is the same wrapper Setup installs automatically — there is
+   no need to download it separately.) Accept the UAC prompt — the installer
    elevates to write the shortcut wiring. Verify the download against
    `SHA256SUMS.txt` on the release page when one is published.
 2. The exe is unsigned, so SmartScreen may show "Windows protected your PC".
