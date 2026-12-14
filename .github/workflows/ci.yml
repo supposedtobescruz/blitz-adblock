@@ -30,7 +30,7 @@ jobs:
       # Node is required by the PAC JS evaluation tests; without this step
       # they silently skip whenever the runner image changes. Node 22 (LTS)
       # via actions/setup-node v4.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
