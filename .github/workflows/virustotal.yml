@@ -1,17 +1,19 @@
 name: VirusTotal Scan
 
-# Per-release VirusTotal scan (non-blocking). Runs on release publish, or
-# manually with a tag. Results are appended to the release body.
+# Manual VirusTotal scan (non-blocking) with a tag. Results are appended
+# to the release body.
 # Requires the VT_API_KEY repository secret (free tier: 4 req/min).
-# Note: a release created manually through the GitHub UI bypasses the
-# release.yml pre-publish gate (test job, smoke tests, SHA256SUMS and VT
-# submit before publish). Such a release must be followed by a manual
-# dispatch of this workflow with its tag so the assets still get scanned.
+# The pre-publish gate in release.yml is the single VT flow for tagged
+# releases (binaries are submitted before publish); this workflow is not
+# triggered on release publish, so there is no race with that gate.
+# Manual dispatch remains for retroactive scans: a release created
+# manually through the GitHub UI bypasses the release.yml pre-publish
+# gate (test job, smoke tests, SHA256SUMS and VT submit before publish),
+# so such a release must be followed by a manual dispatch of this
+# workflow with its tag so the assets still get scanned.
 # The scan action exposes no fail-threshold input, so this workflow only
 # reports results; it cannot block a release.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:

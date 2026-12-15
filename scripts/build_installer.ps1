@@ -9,9 +9,14 @@
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -NoManifest
+#   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -TestHooks
+#     (-TestHooks defines BLITZ_NOADS_TEST_HOOKS for Setup and Clean only, so
+#      their test-only env hooks compile in; release builds omit it and the
+#      hooks stay compiled out. Wrapper never takes the define.)
 param(
     [string]$OutDir = '',
     [switch]$NoManifest,
+    [switch]$TestHooks,
     [string]$Version = ''
 )
 
@@ -344,6 +349,9 @@ $arguments = @(
     '/optimize+',
     "/out:$exePath"
 )
+if ($TestHooks) {
+    $arguments += '/define:BLITZ_NOADS_TEST_HOOKS'
+}
 foreach ($reference in @(
         'System.dll',
         'System.Drawing.dll',
@@ -370,6 +378,9 @@ $cleanArguments = @(
     '/optimize+',
     "/out:$cleanExePath"
 )
+if ($TestHooks) {
+    $cleanArguments += '/define:BLITZ_NOADS_TEST_HOOKS'
+}
 foreach ($reference in @(
         'System.dll',
         'System.Drawing.dll',
