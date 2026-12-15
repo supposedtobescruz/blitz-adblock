@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -98,6 +99,30 @@ def _build(out_dir, *extra):
     except OSError:
         pass
     return _run(args + list(extra), timeout=240)
+
+
+def _cleanup_with_retry(tempdir, timeout=30.0):
+    # A just-run exe (or an antivirus scanner) can still hold a handle when the
+    # class-level build dir is removed, so the unlink fails. Retry with real
+    # sleeps, then give up with ignore_errors: leftover temp litter is
+    # acceptable, a cleanup ERROR on a passed test is not.
+    path = tempdir.name
+    deadline = time.monotonic() + timeout
+    while True:
+        if not os.path.exists(path):
+            break
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                shutil.rmtree(path, ignore_errors=True)
+                break
+            time.sleep(0.25)
+    try:
+        tempdir.cleanup()
+    except Exception:
+        pass
 
 
 def _remove_test_keys(env):
@@ -226,22 +251,63 @@ def _read_shortcut(lnk):
 @unittest.skipUnless(CSC, "in-box .NET Framework csc.exe is required")
 @unittest.skipUnless(POWERSHELL, "PowerShell is required")
 class InstallerBuildTests(unittest.TestCase):
+    """Build and drive the Setup/Clean/Wrapper exes.
+
+    Ten of the twelve tests only read the built exes: installs extract the
+    embedded payload into per-test temp dirs, and the tamper hook rewrites an
+    extracted copy, never the exe itself. They therefore share one
+    ``-NoManifest`` (hooks-enabled) build made in setUpClass instead of
+    rebuilding byte-identical exes per test. The two tests that need a
+    different build keep their own: manifest identity wants the default
+    manifest build, and the version drift test wants failing builds.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._shared = tempfile.TemporaryDirectory()
+        cls.shared_out_dir = os.path.join(cls._shared.name, "installer")
+        cls.shared_build = _build(cls.shared_out_dir, "-NoManifest")
+        version = _project_version()
+        cls.shared_setup_exe = os.path.join(
+            cls.shared_out_dir, "BlitzNoAds-Setup-%s.exe" % version
+        )
+        cls.shared_clean_exe = os.path.join(
+            cls.shared_out_dir, "BlitzNoAds-Clean-%s.exe" % version
+        )
+        cls.shared_wrapper_exe = os.path.join(
+            cls.shared_out_dir, "wrapper", "BlitzNoAdsWrapper.exe"
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        _cleanup_with_retry(cls._shared)
+
+    def _assert_shared_build(self):
+        # Each test below used to build its own copy and assert rc == 0; the
+        # assertion moves here so a broken build still reports the build output
+        # instead of a confusing "exe missing" failure.
+        build = type(self).shared_build
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+
+    def _setup_exe(self):
+        self._assert_shared_build()
+        return type(self).shared_setup_exe
+
+    def _clean_exe(self):
+        self._assert_shared_build()
+        return type(self).shared_clean_exe
+
     def test_build_no_manifest_and_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "installer")
-
-            build = _build(out_dir, "-NoManifest")
+            out_dir = type(self).shared_out_dir
+            build = type(self).shared_build
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
 
-            exe = os.path.join(
-                out_dir, "BlitzNoAds-Setup-%s.exe" % _project_version()
-            )
+            exe = type(self).shared_setup_exe
             self.assertTrue(os.path.isfile(exe), build.stdout)
             self.assertGreater(os.path.getsize(exe), 50 * 1024)
 
-            clean_exe = os.path.join(
-                out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version()
-            )
+            clean_exe = type(self).shared_clean_exe
             self.assertTrue(os.path.isfile(clean_exe), build.stdout)
             self.assertGreater(os.path.getsize(clean_exe), 30 * 1024)
             with open(clean_exe, "rb") as fh:
@@ -249,7 +315,7 @@ class InstallerBuildTests(unittest.TestCase):
             for resource_name in (b"UninstallPs1", b"WiringStatePs1", b"HostsRevertPs1"):
                 self.assertIn(resource_name, clean_bytes)
 
-            wrapper_exe = os.path.join(out_dir, "wrapper", "BlitzNoAdsWrapper.exe")
+            wrapper_exe = type(self).shared_wrapper_exe
             self.assertTrue(os.path.isfile(wrapper_exe), build.stdout)
             # All three exes carry the pyproject-derived 4-part FileVersion, the
             # informational version and the BlitzNoAds company identity.
@@ -398,10 +464,7 @@ class InstallerBuildTests(unittest.TestCase):
         # elevated install.ps1 spawn. A script swapped in that window must not
         # run; Setup re-hashes the extracted scripts before spawning.
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "installer")
-            build = _build(out_dir, "-NoManifest")
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % _project_version())
+            exe = self._setup_exe()
 
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
@@ -437,12 +500,7 @@ class InstallerBuildTests(unittest.TestCase):
         # its embedded copies extracted under the app dir - never %TEMP% - and
         # never execute a tampered installed uninstall.ps1.
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "installer")
-            build = _build(out_dir, "-NoManifest")
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            clean_exe = os.path.join(
-                out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version()
-            )
+            clean_exe = self._clean_exe()
 
             temp_prefix = os.path.join(tempfile.gettempdir(), "BlitzNoAds-Clean-*")
             temp_before = set(glob.glob(temp_prefix))
@@ -522,17 +580,11 @@ class InstallerBuildTests(unittest.TestCase):
             finally:
                 _remove_test_keys(env)
 
-    def _build_clean_exe(self, tmp):
-        out_dir = os.path.join(tmp, "installer")
-        build = _build(out_dir, "-NoManifest")
-        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-        return os.path.join(out_dir, "BlitzNoAds-Clean-%s.exe" % _project_version())
-
     def test_clean_no_gui_cancel_keeps_everything(self):
         # --no-gui keeps the console gate: an answer other than SIL cancels
         # with exit 0 and removes nothing.
         with tempfile.TemporaryDirectory() as tmp:
-            clean_exe = self._build_clean_exe(tmp)
+            clean_exe = self._clean_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -558,7 +610,7 @@ class InstallerBuildTests(unittest.TestCase):
         # --no-gui with SIL then "n" removes the app tree, skips the cache and
         # never touches the real %APPDATA%\Blitz cache path.
         with tempfile.TemporaryDirectory() as tmp:
-            clean_exe = self._build_clean_exe(tmp)
+            clean_exe = self._clean_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -589,7 +641,7 @@ class InstallerBuildTests(unittest.TestCase):
         # the GUI path on an interactive desktop, and BLITZ_NOADS_TEST_FORCE_CONSOLE=1
         # is the documented test hook that swaps in the console flow.
         with tempfile.TemporaryDirectory() as tmp:
-            clean_exe = self._build_clean_exe(tmp)
+            clean_exe = self._clean_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -611,7 +663,7 @@ class InstallerBuildTests(unittest.TestCase):
         # exit nonzero. Clean must record that as a failure, exit 1, and keep
         # the app tree + state file for a retry instead of deleting them.
         with tempfile.TemporaryDirectory() as tmp:
-            clean_exe = self._build_clean_exe(tmp)
+            clean_exe = self._clean_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -653,10 +705,7 @@ class InstallerBuildTests(unittest.TestCase):
         # install.ps1 succeeds. A tampered second run (hash check rejects the
         # scripts before spawn) must restore the previous tree untouched.
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "installer")
-            build = _build(out_dir, "-NoManifest")
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % _project_version())
+            exe = self._setup_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -704,12 +753,8 @@ class InstallerBuildTests(unittest.TestCase):
         if not _com_available():
             self.skipTest("PowerShell with WScript.Shell COM is required")
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "installer")
-            build = _build(out_dir, "-NoManifest")
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            version = _project_version()
-            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % version)
-            clean_exe = os.path.join(out_dir, "BlitzNoAds-Clean-%s.exe" % version)
+            exe = self._setup_exe()
+            clean_exe = self._clean_exe()
 
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
@@ -801,7 +846,7 @@ class InstallerBuildTests(unittest.TestCase):
         # are killed best-effort before the uninstall script runs and the app
         # tree is deleted.
         with tempfile.TemporaryDirectory() as tmp:
-            clean_exe = self._build_clean_exe(tmp)
+            clean_exe = self._clean_exe()
             install_root = os.path.join(tmp, "localappdata")
             os.makedirs(install_root)
             env, paths = _make_clean_env(tmp, install_root)
@@ -949,12 +994,31 @@ class InstallerSourceContractTests(unittest.TestCase):
             self.assertIn("600000", text, name)  # 10 minute overall timeout
             self.assertIn("GetProfileMismatchWarning", text, name)
             self.assertIn("GetExplorerOwnerLeaf", text, name)
-        self.assertIn('AccessibleName = "Installation log"', setup)
-        self.assertIn('AccessibleName = "Cleanup log"', clean)
+        # The log card and its accessible name live in the shared Fluent UI
+        # source; each window only supplies its own spoken label.
+        fluent = self._read(os.path.join("installer", "FluentUi.cs"))
+        self.assertIn("AccessibleName = accessibleName", fluent)
+        self.assertIn('"Installation log"', setup)
+        self.assertIn('"Cleanup log"', clean)
         self.assertIn('AccessibleName = "Installation progress"', setup)
         self.assertIn('AccessibleName = "Cleanup progress"', clean)
-        self.assertIn("AcceptButton", setup)
-        self.assertIn("AcceptButton", clean)
+        self.assertIn("AcceptButton", fluent)
+        self.assertIn("_pages.OptionsAccept = _btnInstall", setup)
+        self.assertIn("_pages.OptionsAccept = _btnRemove", clean)
+        # Shared primitives are defined once, in the shared source.
+        for shared_type in (
+            "FluentPalette",
+            "FluentGeometry",
+            "FluentButton",
+            "FluentCheckBox",
+            "FluentProgressBar",
+            "GradientPanel",
+            "CardPanel",
+            "StatusCircle",
+        ):
+            self.assertIn("class %s" % shared_type, fluent)
+            self.assertNotIn("class %s" % shared_type, setup)
+            self.assertNotIn("class %s" % shared_type, clean)
         # Dead 2-arg overload must stay gone; only the 3-arg spawn remains.
         self.assertNotIn(
             "RunUninstall(string scriptPath, string workingDirectory)\n",
