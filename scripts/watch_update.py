@@ -185,6 +185,18 @@ def read_watch_lock(lock_path: str) -> tuple[int | None, str]:
 
 
 def _kill_pid(pid: int) -> None:
+    # taskkill /F terminates exactly this pid. os.kill(SIGTERM) on Windows
+    # can surface as a console control event to the holder's whole process
+    # group (including this process when it spawned the holder), which
+    # interrupted CI runs with KeyboardInterrupt mid-acquire.
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/F"],
+            capture_output=True, timeout=10,
+        )
+        return
+    except (OSError, subprocess.SubprocessError):
+        pass
     try:
         os.kill(pid, signal.SIGTERM)
     except (OSError, ValueError):

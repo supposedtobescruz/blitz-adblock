@@ -292,6 +292,9 @@ class SingletonLockTests(unittest.TestCase):
         proc = _sp.Popen(
             [sys.executable, holder_script, lock, mode, ready],
             stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+            # Own process group: kill signals aimed at the holder must not
+            # surface as console control events in this test process.
+            creationflags=getattr(_sp, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         deadline = 10.0
         import time as _time
