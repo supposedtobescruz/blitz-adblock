@@ -20,6 +20,7 @@ using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -35,6 +36,7 @@ namespace BlitzNoAds
         public string ScriptsDir;
         public string UninstallScript;
         public string BlitzProgramsDir;
+        public string BlitzDirSource;
         public string HardlinkReal;
         public string HardlinkWer;
         public string StartMenuDir;
@@ -76,6 +78,11 @@ namespace BlitzNoAds
         // between phases. Null in the console flow.
         internal static BackgroundWorker ActiveWorker;
 
+        // Set once uninstall.ps1 has completed successfully. From that point
+        // a late cancel loses to the completed uninstall instead of turning
+        // a finished removal into a reported cancellation.
+        internal static bool CleanupCommitted;
+
         private static Mutex _instanceMutex;
 
         // Cross-process guard shared with Setup (same mutex name): only one
@@ -115,6 +122,7 @@ namespace BlitzNoAds
 
         internal static void ThrowIfCancelled()
         {
+            if (CleanupCommitted) { return; }
             if (IsCancellationPending())
             {
                 throw new OperationCanceledException("cancelled");
@@ -185,12 +193,30 @@ namespace BlitzNoAds
                 using (Process process = Process.Start(info))
                 {
                     if (process == null) { return null; }
-                    string output = process.StandardOutput.ReadToEnd();
+                    // Async reads drain both pipes while the timeout below
+                    // bounds the whole probe; a blocking ReadToEnd first could
+                    // hang past the timeout waiting for a stuck child.
+                    StringBuilder outputBuilder = new StringBuilder();
+                    object outputGate = new object();
+                    process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) { return; }
+                        lock (outputGate) { outputBuilder.Append(e.Data).Append('\n'); }
+                    };
+                    process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        // Drain stderr so a chatty child cannot fill the pipe.
+                    };
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
                     if (!process.WaitForExit(3000))
                     {
                         try { process.Kill(); } catch { }
                         return null;
                     }
+                    process.WaitForExit();
+                    string output;
+                    lock (outputGate) { output = outputBuilder.ToString(); }
                     if (string.IsNullOrWhiteSpace(output)) { return null; }
                     string owner = output.Trim().Split(new char[] { '\r', '\n' })[0].Trim();
                     int slash = owner.LastIndexOf('\\');
@@ -224,12 +250,15 @@ namespace BlitzNoAds
             }
 
             // Test hook: forces the console path so CI runs stay deterministic
-            // (no window can appear on an interactive build agent). Production
-            // runs never set BLITZ_NOADS_TEST_FORCE_CONSOLE.
-            bool forceConsole = string.Equals(
+            // (no window can appear on an interactive build agent). The env
+            // read only compiles into test-hook builds.
+            bool forceConsole = false;
+#if BLITZ_NOADS_TEST_HOOKS
+            forceConsole = string.Equals(
                 (Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_FORCE_CONSOLE") ?? "").Trim(),
                 "1",
                 StringComparison.Ordinal);
+#endif
             bool gui = !dryRun && !silent && !noGui && !forceConsole && Environment.UserInteractive;
 
             if (!dryRun && !TryAcquireSingleInstance())
@@ -287,8 +316,12 @@ namespace BlitzNoAds
             // the parent. With the test override the override itself is the
             // tree root: never delete the parent of an arbitrary path.
             string rootDir = appDir;
-            if (string.IsNullOrWhiteSpace(
-                Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR")))
+            bool hasInstallDirOverride = false;
+#if BLITZ_NOADS_TEST_HOOKS
+            hasInstallDirOverride = !string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR"));
+#endif
+            if (!hasInstallDirOverride)
             {
                 string parent = Path.GetDirectoryName(appDir.TrimEnd(Path.DirectorySeparatorChar));
                 if (!string.IsNullOrEmpty(parent))
@@ -297,8 +330,13 @@ namespace BlitzNoAds
                 }
             }
             string scriptsDir = Path.Combine(appDir, "scripts");
-            string blitzProgramsDir = GetBlitzInstallDir(localAppData);
-            string cacheRoot = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_CACHE_ROOT");
+            string blitzDirSource;
+            string blitzProgramsDir = GetBlitzInstallDir(localAppData, appDir, out blitzDirSource);
+            Console.WriteLine("Blitz install dir (" + blitzDirSource + "): " + blitzProgramsDir);
+            string cacheRoot = null;
+#if BLITZ_NOADS_TEST_HOOKS
+            cacheRoot = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_CACHE_ROOT");
+#endif
             if (string.IsNullOrWhiteSpace(cacheRoot))
             {
                 cacheRoot = Path.Combine(appData, "Blitz");
@@ -310,6 +348,7 @@ namespace BlitzNoAds
             targets.ScriptsDir = scriptsDir;
             targets.UninstallScript = Path.Combine(scriptsDir, "uninstall.ps1");
             targets.BlitzProgramsDir = blitzProgramsDir;
+            targets.BlitzDirSource = blitzDirSource;
             targets.HardlinkReal = Path.Combine(blitzProgramsDir, "BlitzReal.exe");
             targets.HardlinkWer = Path.Combine(blitzProgramsDir, "BlitzReal_wer.dll");
             targets.StartMenuDir = GetStartMenuDir(programs);
@@ -398,6 +437,7 @@ namespace BlitzNoAds
             Console.WriteLine("IFEO key: HKLM\\" + IfeoParent + "\\Blitz.exe");
             Console.WriteLine("  delete Debugger value only when it contains BlitzNoAds");
             Console.WriteLine("IFEO key (Wow6432Node): HKLM\\" + IfeoWowParent + "\\Blitz.exe");
+            Console.WriteLine("Blitz install dir source: " + targets.BlitzDirSource);
             Console.WriteLine("hardlink: " + targets.HardlinkReal);
             Console.WriteLine("hardlink: " + targets.HardlinkWer);
             Console.WriteLine("registry key: HKCU\\" + UninstallKeyPath + "\\" + UninstallKeyName);
@@ -421,6 +461,12 @@ namespace BlitzNoAds
         internal static List<string> ExecuteCleanup(CleanTargets targets, bool wipeCache)
         {
             List<string> failures = new List<string>();
+            CleanupCommitted = false;
+
+            // (0) Stop the background watcher/proxy first so neither can
+            // restart or rewrite wiring while the tree is being removed.
+            // Best-effort only: a stale or foreign pid file never fails cleanup.
+            KillBackgroundProcesses(targets);
 
             // (1) Prefer the hash-known embedded uninstall copy. The installed
             // scripts are user-writable, so they are only executed when all
@@ -439,16 +485,20 @@ namespace BlitzNoAds
                 {
                     ReportOk("using installed uninstall.ps1 (hash verified): " + targets.UninstallScript);
                     int code = RunUninstall(targets.UninstallScript, targets.ScriptsDir, testArgs);
-                    ThrowIfCancelled();
                     if (code == 0)
                     {
+                        // Commit before the cancel re-check: success wins when
+                        // the cancel arrived after the uninstall completed.
                         uninstallOk = true;
+                        CleanupCommitted = true;
+                        ThrowIfCancelled();
                         ReportOk("uninstall.ps1 finished");
                     }
                     else
                     {
                         ReportFail("uninstall.ps1 exited with code " + code);
                         failures.Add("uninstall.ps1 exited with code " + code);
+                        ThrowIfCancelled();
                     }
                 }
                 else if (!embeddedAvailable)
@@ -477,16 +527,18 @@ namespace BlitzNoAds
                     ReportOk("using embedded uninstall.ps1 (extracted to app dir): " + embeddedScript);
                     string extraArgs = "-Base \"" + targets.ScriptsDir + "\" -StatePath \"" + statePath + "\"" + testArgs;
                     int code = RunUninstall(embeddedScript, targets.ScriptsDir, extraArgs);
-                    ThrowIfCancelled();
                     if (code == 0)
                     {
                         uninstallOk = true;
+                        CleanupCommitted = true;
+                        ThrowIfCancelled();
                         ReportOk("embedded uninstall.ps1 finished");
                     }
                     else
                     {
                         ReportFail("embedded uninstall.ps1 exited with code " + code);
                         failures.Add("embedded uninstall.ps1 exited with code " + code);
+                        ThrowIfCancelled();
                     }
                 }
             }
@@ -556,6 +608,76 @@ namespace BlitzNoAds
             return failures;
         }
 
+        // Kills the update watcher and the optional local proxy from their
+        // pid/lock files: the watcher lock next to the app dir (new location)
+        // plus the legacy lock inside build\, and the proxy pid file. Each
+        // file's first integer line is the PID. Best-effort: every error is a
+        // warning only and never fails the cleanup.
+        internal static void KillBackgroundProcesses(CleanTargets targets)
+        {
+            try
+            {
+                string appParent = Path.GetDirectoryName(targets.AppDir.TrimEnd(
+                    Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!string.IsNullOrEmpty(appParent))
+                {
+                    KillProcessFromPidFile(
+                        Path.Combine(appParent, ".update-watch.lock"), "update watcher");
+                }
+                string buildDir = Path.Combine(targets.AppDir, "build");
+                KillProcessFromPidFile(
+                    Path.Combine(buildDir, ".update-watch.lock"), "update watcher");
+                KillProcessFromPidFile(
+                    Path.Combine(buildDir, "local-proxy.pid"), "local proxy");
+            }
+            catch (Exception ex)
+            {
+                ReportWarn("background process kill failed (continuing): " + ex.Message);
+            }
+        }
+
+        private static void KillProcessFromPidFile(string path, string label)
+        {
+            try
+            {
+                if (!File.Exists(path)) { return; }
+                string text = File.ReadAllText(path);
+                int pid = 0;
+                bool found = false;
+                foreach (string line in text.Split(new char[] { '\r', '\n' }))
+                {
+                    int parsed;
+                    if (int.TryParse(line.Trim(), out parsed))
+                    {
+                        pid = parsed;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found || pid <= 0)
+                {
+                    ReportWarn("no pid found in " + label + " pid file (continuing): " + path);
+                    return;
+                }
+                try
+                {
+                    using (Process process = Process.GetProcessById(pid))
+                    {
+                        process.Kill();
+                    }
+                    ReportOk("stopped " + label + " process " + pid + " (pid file " + path + ")");
+                }
+                catch (Exception ex)
+                {
+                    ReportWarn("could not stop " + label + " process " + pid + " (continuing): " + ex.Message);
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportWarn("could not read " + label + " pid file " + path + " (continuing): " + ex.Message);
+            }
+        }
+
         private static void ReportPhase(int phase, string label)
         {
             ThrowIfCancelled();
@@ -607,7 +729,10 @@ namespace BlitzNoAds
         private static string GetInstallDir()
         {
             // Test/support override: full install dir, mirrors Setup.GetInstallDir.
-            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+            string overrideDir = null;
+#if BLITZ_NOADS_TEST_HOOKS
+            overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+#endif
             if (!string.IsNullOrWhiteSpace(overrideDir))
             {
                 return Path.GetFullPath(overrideDir.Trim());
@@ -619,19 +744,111 @@ namespace BlitzNoAds
                 "app");
         }
 
-        private static string GetBlitzInstallDir(string localAppData)
+        // Resolution order: test override (test-hook builds only), then the
+        // wrapper config InstallDir recorded at install time, then registry
+        // discovery of the Blitz uninstall InstallLocation, then the default.
+        // The winning source is reported via `source` and logged by the caller.
+        private static string GetBlitzInstallDir(string localAppData, string appDir, out string source)
         {
-            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR");
+            source = "default";
+            string overrideDir = null;
+#if BLITZ_NOADS_TEST_HOOKS
+            overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_BLITZ_INSTALL_DIR");
+#endif
             if (!string.IsNullOrWhiteSpace(overrideDir))
             {
+                source = "test override";
                 return Path.GetFullPath(overrideDir.Trim());
+            }
+            try
+            {
+                string configPath = Path.Combine(Path.Combine(appDir, "wrapper"), "wrapper.config.json");
+                if (File.Exists(configPath))
+                {
+                    string text = File.ReadAllText(configPath);
+                    Match match = Regex.Match(text, "\"InstallDir\"\\s*:\\s*\"([^\"]*)\"");
+                    if (match.Success)
+                    {
+                        string dir = match.Groups[1].Value.Replace(@"\\", @"\").Trim();
+                        if (!string.IsNullOrWhiteSpace(dir))
+                        {
+                            source = "wrapper.config.json";
+                            return Path.GetFullPath(dir);
+                        }
+                    }
+                }
+            }
+            catch { }
+            string registryDir = ResolveBlitzInstallDirFromRegistry();
+            if (!string.IsNullOrWhiteSpace(registryDir))
+            {
+                source = "registry";
+                return registryDir;
             }
             return Path.Combine(Path.Combine(localAppData, "Programs"), "Blitz");
         }
 
+        private static string ResolveBlitzInstallDirFromRegistry()
+        {
+            string candidate = null;
+            RegistryKey[] roots = new RegistryKey[]
+            {
+                Registry.CurrentUser,
+                Registry.LocalMachine
+            };
+            string[] subPaths = new string[]
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            foreach (RegistryKey root in roots)
+            {
+                foreach (string subPath in subPaths)
+                {
+                    try
+                    {
+                        using (RegistryKey uninstall = root.OpenSubKey(subPath, false))
+                        {
+                            if (uninstall == null) { continue; }
+                            foreach (string subKeyName in uninstall.GetSubKeyNames())
+                            {
+                                try
+                                {
+                                    using (RegistryKey subKey = uninstall.OpenSubKey(subKeyName, false))
+                                    {
+                                        if (subKey == null) { continue; }
+                                        string location = subKey.GetValue("InstallLocation") as string;
+                                        if (string.IsNullOrWhiteSpace(location)) { continue; }
+                                        location = location.Trim().Trim('"').TrimEnd('\\');
+                                        if (File.Exists(Path.Combine(location, "Blitz.exe")))
+                                        {
+                                            return location;
+                                        }
+                                        string displayName = subKey.GetValue("DisplayName") as string;
+                                        if (candidate == null && displayName != null &&
+                                            displayName.IndexOf("Blitz", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                            location.EndsWith(@"\Blitz", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            candidate = location;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return candidate;
+        }
+
         private static string GetStartMenuDir(string programs)
         {
-            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_STARTMENU_DIR");
+            string overrideDir = null;
+#if BLITZ_NOADS_TEST_HOOKS
+            overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_STARTMENU_DIR");
+#endif
             if (!string.IsNullOrWhiteSpace(overrideDir))
             {
                 return Path.GetFullPath(overrideDir.Trim());
@@ -641,6 +858,7 @@ namespace BlitzNoAds
 
         private static bool SkipIfeoCleanup()
         {
+#if BLITZ_NOADS_TEST_HOOKS
             string skip = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_SKIP_IFEO");
             if (!string.IsNullOrEmpty(skip) && skip.Trim() == "1")
             {
@@ -648,6 +866,9 @@ namespace BlitzNoAds
             }
             return !string.IsNullOrWhiteSpace(
                 Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_IFEO_ROOT_PATH"));
+#else
+            return false;
+#endif
         }
 
         private static string BuildTestUninstallArgs()
@@ -659,6 +880,7 @@ namespace BlitzNoAds
             // racing the detached deleter inside uninstall.ps1.
             StringBuilder args = new StringBuilder();
             args.Append("-SkipAppTreeRemoval");
+#if BLITZ_NOADS_TEST_HOOKS
             AppendArgument(args, "-UninstallKeyPath",
                 Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH"));
             AppendArgument(args, "-StartMenuDir",
@@ -675,6 +897,7 @@ namespace BlitzNoAds
                 ifeoRoot = @"HKCU:\Software\BlitzNoAds-Clean-Test-Ifeo";
             }
             AppendArgument(args, "-IfeoRootPath", ifeoRoot);
+#endif
             return args.Length == 0 ? string.Empty : " " + args.ToString();
         }
 
@@ -802,6 +1025,18 @@ namespace BlitzNoAds
             ActiveProcess = process;
             try
             {
+                // Re-check right after the spawn assignment: a cancel that
+                // raced the start kills the child it just missed. CleanupCommitted
+                // is still false here, so the check always applies at spawn time.
+                try
+                {
+                    ThrowIfCancelled();
+                }
+                catch (OperationCanceledException)
+                {
+                    KillActiveProcess();
+                    throw;
+                }
                 // Poll in slices so a GUI cancel can kill the child; the final
                 // parameterless wait flushes any async handlers.
                 while (!process.WaitForExit(500))
@@ -920,8 +1155,11 @@ namespace BlitzNoAds
         {
             try
             {
-                string overridePath = Environment.GetEnvironmentVariable(
+                string overridePath = null;
+#if BLITZ_NOADS_TEST_HOOKS
+                overridePath = Environment.GetEnvironmentVariable(
                     "BLITZ_NOADS_TEST_UNINSTALL_KEY_PATH");
+#endif
                 string fullPath = string.IsNullOrWhiteSpace(overridePath)
                     ? UninstallKeyPath + "\\" + UninstallKeyName
                     : NormalizeCurrentUserKeyPath(overridePath.Trim());
@@ -1431,6 +1669,7 @@ namespace BlitzNoAds
         private System.Windows.Forms.Timer _timeoutTimer;
         private bool _completed;
         private bool _cancelTimedOut;
+        private bool _closeWhenCancelled;
 
         public int ExitCode { get; private set; }
 
@@ -1451,6 +1690,7 @@ namespace BlitzNoAds
                     return;
                 }
                 ExitCode = 1;
+                _closeWhenCancelled = true;
                 e.Cancel = true;
                 RequestWorkerCancel();
                 return;
@@ -1853,7 +2093,9 @@ namespace BlitzNoAds
             try
             {
                 e.Result = Clean.ExecuteCleanup(_targets, wipeCache);
-                if (worker.CancellationPending)
+                // Success commit wins: a cancel arriving after the uninstall
+                // completed is not reported as a cancellation.
+                if (worker.CancellationPending && !Clean.CleanupCommitted)
                 {
                     e.Cancel = true;
                 }
@@ -1895,6 +2137,11 @@ namespace BlitzNoAds
             if (e.Cancelled)
             {
                 ExitCode = 1;
+                if (_closeWhenCancelled)
+                {
+                    Close();
+                    return;
+                }
                 ShowResult(true, "Removal cancelled",
                     (_cancelTimedOut
                         ? "Cleanup timed out after 10 minutes and was cancelled.\r\n\r\n"

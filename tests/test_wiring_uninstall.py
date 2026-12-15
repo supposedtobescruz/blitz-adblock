@@ -376,6 +376,58 @@ class WiringUninstallTests(unittest.TestCase):
                 (result.stdout + result.stderr).lower(),
             )
 
+    def test_uninstall_refuses_source_tree_without_install_markers(self):
+        # Issue #68: a tree with source markers (pyproject.toml + domains.txt)
+        # but no install markers (wrapper config / wiring state) is never
+        # deleted by the registered uninstaller; the deletion is refused and
+        # every file stays intact for a retry.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "fake-source")
+            fake_scripts = os.path.join(fake, "scripts")
+            os.makedirs(fake_scripts)
+            shutil.copy2(UNINSTALL, os.path.join(fake_scripts, "uninstall.ps1"))
+            shutil.copy2(
+                os.path.join(SCRIPTS, "wiring_state.ps1"),
+                os.path.join(fake_scripts, "wiring_state.ps1"),
+            )
+            shutil.copy2(
+                os.path.join(ROOT, "pyproject.toml"), os.path.join(fake, "pyproject.toml")
+            )
+            shutil.copy2(os.path.join(ROOT, "domains.txt"), os.path.join(fake, "domains.txt"))
+
+            result = _ps_script(
+                os.path.join(fake_scripts, "uninstall.ps1"),
+                [
+                    "-Base",
+                    fake_scripts,
+                    "-StatePath",
+                    os.path.join(tmp, "missing-state.json"),
+                    "-LauncherShortcutName",
+                    self._unique_launcher_name(),
+                    "-StartMenuDir",
+                    os.path.join(tmp, "startmenu-never-created"),
+                    "-IfeoRootPath",
+                    "HKCU:\\Software\\BlitzNoAdsTestIfeo" + uuid.uuid4().hex,
+                    "-BlitzInstallDir",
+                    os.path.join(tmp, "Blitz"),
+                    "-UninstallKeyPath",
+                    "HKCU:\\Software\\BlitzNoAdsTestUninstall" + uuid.uuid4().hex,
+                ],
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("without installed markers", output)
+            for rel in (
+                "pyproject.toml",
+                "domains.txt",
+                os.path.join("scripts", "uninstall.ps1"),
+                os.path.join("scripts", "wiring_state.ps1"),
+            ):
+                self.assertTrue(
+                    os.path.isfile(os.path.join(fake, rel)),
+                    "refused tree lost a file: %s" % rel,
+                )
+
     def test_uninstall_removes_registration_and_app_tree(self):
         # Registered uninstaller completeness: its own HKCU key is removed and
         # the app tree (everything except the running script, then the rest

@@ -148,12 +148,119 @@ def _debugger_value(key_path):
     return proc.stdout.strip()
 
 
+def _is_current_principal_admin():
+    if not POWERSHELL:
+        return False
+    proc = _ps(
+        "$p = New-Object Security.Principal.WindowsPrincipal("
+        "[Security.Principal.WindowsIdentity]::GetCurrent()); "
+        "Write-Output $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"
+    )
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
 class InstallScriptPolicyTests(unittest.TestCase):
     def test_install_script_has_no_executionpolicy_bypass(self):
         with open(INSTALL, encoding="utf-8") as fh:
             text = fh.read()
         self.assertNotIn("-ExecutionPolicy Bypass", text)
         self.assertIn("-ExecutionPolicy RemoteSigned", text)
+
+    def test_uninstall_whatif_never_elevates_with_fake_ifeo(self):
+        # Issue #67: a BlitzNoAds IFEO value under a fake HKCU root must not
+        # trigger the elevation relaunch on the -WhatIf (dry-run) path; the
+        # run completes as a dry run and the fake value survives untouched.
+        if not POWERSHELL:
+            self.skipTest("PowerShell is required")
+        with tempfile.TemporaryDirectory() as tmp:
+            base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            parent = base_key + "\\IFEO"
+            key_path = parent + "\\Blitz.exe"
+            wrapper = '"C:\\fake\\BlitzNoAdsWrapper.exe"'
+            created = _ps(
+                "New-Item -Path %s -Force | Out-Null; "
+                "Set-ItemProperty -Path %s -Name Debugger -Value %s"
+                % (_ps_quote(key_path), _ps_quote(key_path), _ps_quote(wrapper))
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            try:
+                proc = _ps_script(
+                    UNINSTALL,
+                    [
+                        "-Base", SCRIPTS,
+                        "-StatePath", os.path.join(tmp, "missing-state.json"),
+                        "-LauncherShortcutName", "BlitzNoAdsTest-" + uuid.uuid4().hex,
+                        "-StartMenuDir", os.path.join(tmp, "startmenu-never-created"),
+                        "-IfeoRootPath", parent,
+                        "-BlitzInstallDir", os.path.join(tmp, "Blitz"),
+                        "-UninstallKeyPath", base_key + "Uninstall",
+                        "-WhatIf",
+                    ],
+                    timeout=120,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("would delete IFEO Debugger value", proc.stdout)
+                self.assertEqual(_debugger_value(key_path), wrapper)
+            finally:
+                _remove_key(base_key)
+
+    def test_uninstall_relaunches_elevated_when_ifeo_present(self):
+        # Issue #67: unelevated with a BlitzNoAds IFEO value present, the
+        # script relaunches via Start-Process -Verb RunAs with the
+        # -ElevatedRelaunch marker and exits with the child code (the exit
+        # propagation itself is pinned by source contract; an in-session
+        # mock cannot propagate a nonzero code through the -Command host),
+        # without side effects in the parent. Start-Process is mocked
+        # in-session so no real UAC prompt can appear.
+        if not POWERSHELL:
+            self.skipTest("PowerShell is required")
+        if _is_current_principal_admin():
+            self.skipTest("relaunch path requires an unelevated principal")
+        with tempfile.TemporaryDirectory() as tmp:
+            base_key = "HKCU:\\Software\\BlitzNoAdsTest" + uuid.uuid4().hex
+            parent = base_key + "\\IFEO"
+            key_path = parent + "\\Blitz.exe"
+            wrapper = '"C:\\fake\\BlitzNoAdsWrapper.exe"'
+            created = _ps(
+                "New-Item -Path %s -Force | Out-Null; "
+                "Set-ItemProperty -Path %s -Name Debugger -Value %s"
+                % (_ps_quote(key_path), _ps_quote(key_path), _ps_quote(wrapper))
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            marker = os.path.join(tmp, "relaunch-marker.txt")
+            command = "\n".join(
+                [
+                    "function Start-Process {",
+                    "    [CmdletBinding()] param([string]$FilePath, [string]$Verb, [string]$ArgumentList, [switch]$Wait, [switch]$PassThru, [string]$WindowStyle)",
+                    "    [IO.File]::WriteAllText(%s, ($Verb + '|' + $FilePath + '|' + $ArgumentList))" % _ps_quote(marker),
+                    "    return [pscustomobject]@{ ExitCode = 0 }",
+                    "}",
+                    "& %s -Base %s -StatePath %s -LauncherShortcutName %s -StartMenuDir %s -IfeoRootPath %s -BlitzInstallDir %s -UninstallKeyPath %s -SkipAppTreeRemoval"
+                    % (
+                        _ps_quote(UNINSTALL),
+                        _ps_quote(SCRIPTS),
+                        _ps_quote(os.path.join(tmp, "missing-state.json")),
+                        _ps_quote("BlitzNoAdsTest-" + uuid.uuid4().hex),
+                        _ps_quote(os.path.join(tmp, "startmenu-never-created")),
+                        _ps_quote(parent),
+                        _ps_quote(os.path.join(tmp, "Blitz")),
+                        _ps_quote(base_key + "Uninstall"),
+                    ),
+                ]
+            )
+            try:
+                proc = _ps(command, timeout=120)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("elevated uninstall exited with code 0", proc.stdout)
+                self.assertTrue(os.path.isfile(marker), proc.stdout + proc.stderr)
+                with open(marker, encoding="utf-8") as fh:
+                    recorded = fh.read()
+                self.assertIn("RunAs", recorded)
+                self.assertIn("uninstall.ps1", recorded)
+                self.assertIn("-ElevatedRelaunch", recorded)
+                self.assertEqual(_debugger_value(key_path), wrapper)
+            finally:
+                _remove_key(base_key)
 
 
 @unittest.skipUnless(HAS_COM, "PowerShell with WScript.Shell COM is required")
@@ -539,6 +646,10 @@ class InstallScriptTests(unittest.TestCase):
                         "-UninstallKeyPath",
                         base_key + "Uninstall",
                         "-SkipAppTreeRemoval",
+                        # The fake HKCU IFEO value is BlitzNoAds-owned, so an
+                        # unelevated run would take the elevation relaunch;
+                        # the marker simulates the already-elevated child.
+                        "-ElevatedRelaunch",
                     ],
                     timeout=120,
                 )

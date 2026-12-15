@@ -33,9 +33,11 @@ param(
     [switch]$SkipUninstallRegister,
     [switch]$SkipShortcuts,
     [switch]$SkipDesktopShortcut,
+    [switch]$EnableDesktopShortcut,
     [switch]$SkipStartMenuShortcuts,
     [switch]$SkipAutostart,
     [switch]$SkipIfeo,
+    [switch]$EnableIfeo,
     [string]$IfeoRootPath = '',
     [string]$BlitzInstallDir = '',
     [string]$VersionFilePath = '',
@@ -74,6 +76,18 @@ try {
 }
 catch {
     Write-InstallLog "WARNING: could not read installer preferences: $($_.Exception.Message)"
+}
+
+# Explicit enable switches (Setup passes these for interactive runs instead of
+# a switch-false value, which PowerShell 5.1 cannot bind from a native command
+# line): the current choice wins over saved prefs copied from a prior install.
+if ($PSBoundParameters.ContainsKey('EnableDesktopShortcut')) {
+    $SkipDesktopShortcut = $false
+    Write-InstallLog 'desktop shortcut enabled (explicit switch)'
+}
+if ($PSBoundParameters.ContainsKey('EnableIfeo')) {
+    $SkipIfeo = $false
+    Write-InstallLog 'IFEO update protection enabled (explicit switch)'
 }
 
 # --- hermetic test overrides ---------------------------------------------------

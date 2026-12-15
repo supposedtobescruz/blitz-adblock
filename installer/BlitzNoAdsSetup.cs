@@ -43,7 +43,31 @@ namespace BlitzNoAds
         // cancel path can kill it. Null outside a spawn.
         internal static Process ActiveProcess;
 
+        // GUI worker driving the install, if any; cancellation is checked
+        // immediately after the child spawn. Null in the console flow.
+        internal static BackgroundWorker ActiveWorker;
+
+        // Set at the backup-commit point in RunInstaller. Once the backup of
+        // the previous tree is committed, a cancel that arrives afterwards
+        // loses to the successful install instead of reporting a cancel.
+        internal static bool BackupCommitted;
+
         private static Mutex _instanceMutex;
+
+        internal static bool IsCancellationPending()
+        {
+            BackgroundWorker worker = ActiveWorker;
+            return worker != null && worker.CancellationPending;
+        }
+
+        internal static void ThrowIfCancelled()
+        {
+            if (BackupCommitted) { return; }
+            if (IsCancellationPending())
+            {
+                throw new OperationCanceledException("cancelled");
+            }
+        }
 
         // Cross-process guard shared with Clean (same mutex name): only one
         // installer at a time may mutate shortcuts/registry/app tree. An
@@ -137,12 +161,30 @@ namespace BlitzNoAds
                 using (Process process = Process.Start(info))
                 {
                     if (process == null) { return null; }
-                    string output = process.StandardOutput.ReadToEnd();
+                    // Async reads drain both pipes while the timeout below
+                    // bounds the whole probe; a blocking ReadToEnd first could
+                    // hang past the timeout waiting for a stuck child.
+                    StringBuilder outputBuilder = new StringBuilder();
+                    object outputGate = new object();
+                    process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) { return; }
+                        lock (outputGate) { outputBuilder.Append(e.Data).Append('\n'); }
+                    };
+                    process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        // Drain stderr so a chatty child cannot fill the pipe.
+                    };
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
                     if (!process.WaitForExit(3000))
                     {
                         try { process.Kill(); } catch { }
                         return null;
                     }
+                    process.WaitForExit();
+                    string output;
+                    lock (outputGate) { output = outputBuilder.ToString(); }
                     if (string.IsNullOrWhiteSpace(output)) { return null; }
                     string owner = output.Trim().Split(new char[] { '\r', '\n' })[0].Trim();
                     int slash = owner.LastIndexOf('\\');
@@ -290,7 +332,10 @@ namespace BlitzNoAds
         internal static string GetInstallDir()
         {
             // Test/support override: full install dir, bypasses LocalApplicationData.
-            string overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+            string overrideDir = null;
+#if BLITZ_NOADS_TEST_HOOKS
+            overrideDir = Environment.GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR");
+#endif
             if (!string.IsNullOrWhiteSpace(overrideDir))
             {
                 return Path.GetFullPath(overrideDir.Trim());
@@ -329,6 +374,9 @@ namespace BlitzNoAds
                     return 0;
                 }
 
+                // The single-instance mutex is already held, so no concurrent
+                // run can own the stale siblings swept here.
+                CleanupStaleBackupSiblings(installDir, null);
                 string backupPath = ExtractPayload(payload, installDir, null);
                 Console.WriteLine("payload extracted to " + installDir);
 
@@ -342,18 +390,27 @@ namespace BlitzNoAds
                     throw new FileNotFoundException("install.ps1 missing after extraction.", installScript);
                 }
 
+                // ExtractPayload carried the previous install's prefs into the
+                // new tree; they only preset the prompt default and the
+                // effective IFEO decision (there is no console IFEO prompt).
+                // Interactive runs pass explicit choices to install.ps1 below,
+                // so these values cannot silently override a fresh answer.
+                bool prefDesktopShortcut = true;
+                bool prefKeepBlockingAfterUpdates = true;
+                TryReadInstallerPrefs(installDir, out prefDesktopShortcut, out prefKeepBlockingAfterUpdates);
                 bool createDesktopShortcut = true;
                 if (!silent)
                 {
-                    createDesktopShortcut = PromptDesktopShortcut();
+                    createDesktopShortcut = PromptDesktopShortcut(prefDesktopShortcut);
                 }
+                bool skipIfeo = !prefKeepBlockingAfterUpdates;
 
                 // The prompt above is an extract-to-run window: a same-user
                 // process could swap scripts in it. RunInstaller re-hashes every
                 // extracted script against the embedded payload manifest before
                 // spawning powershell.exe, so the window no longer matters.
                 ApplyTestScriptTamper(installDir);
-                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, false, null, silent, backupPath);
+                int exitCode = RunInstaller(installDir, installScript, logPath, !createDesktopShortcut, skipIfeo, null, silent, backupPath, !silent);
                 if (exitCode != 0)
                 {
                     if (!silent && !noGui)
@@ -375,7 +432,7 @@ namespace BlitzNoAds
                 if (!silent)
                 {
                     string prefsError;
-                    WriteInstallerPrefs(installDir, createDesktopShortcut, true, out prefsError);
+                    WriteInstallerPrefs(installDir, createDesktopShortcut, !skipIfeo, out prefsError);
                     if (!string.IsNullOrEmpty(prefsError))
                     {
                         Console.WriteLine("[setup] WARNING: could not write installer preferences: " + prefsError);
@@ -413,22 +470,25 @@ namespace BlitzNoAds
             }
         }
 
-        private static bool PromptDesktopShortcut()
+        private static bool PromptDesktopShortcut(bool defaultCreateDesktopShortcut)
         {
-            Console.Write("Create desktop shortcut? [Y/n]: ");
+            Console.Write(defaultCreateDesktopShortcut
+                ? "Create desktop shortcut? [Y/n]: "
+                : "Create desktop shortcut? [y/N]: ");
             string answer;
             try { answer = Console.ReadLine(); }
-            catch (IOException) { return true; }
-            if (string.IsNullOrWhiteSpace(answer)) { return true; }
+            catch (IOException) { return defaultCreateDesktopShortcut; }
+            if (string.IsNullOrWhiteSpace(answer)) { return defaultCreateDesktopShortcut; }
             answer = answer.Trim().ToLowerInvariant();
             return !(answer == "n" || answer == "no");
         }
 
         // Test-only hook: simulates an attacker swapping an extracted script in
-        // the window between extraction and the elevated spawn. Production runs
-        // have no BLITZ_NOADS_TEST_TAMPER_SCRIPT set.
+        // the window between extraction and the elevated spawn. The body only
+        // compiles into test-hook builds.
         private static void ApplyTestScriptTamper(string installDir)
         {
+#if BLITZ_NOADS_TEST_HOOKS
             string relative = Environment.GetEnvironmentVariable("BLITZ_NOADS_TEST_TAMPER_SCRIPT");
             if (string.IsNullOrWhiteSpace(relative)) { return; }
             string path = Path.Combine(installDir, relative.Trim());
@@ -446,6 +506,7 @@ namespace BlitzNoAds
                     .Append("' | Out-Null\r\n");
             }
             File.AppendAllText(path, extra.ToString(), new UTF8Encoding(false));
+#endif
         }
 
         private static bool dryRunReport(Stream payload)
@@ -730,6 +791,19 @@ namespace BlitzNoAds
                     {
                         File.Copy(oldPrefs, Path.Combine(staging, ".installer-prefs.json"), true);
                     }
+                    // Parity with prefs: the wiring state records the original
+                    // shortcut/Run targets and must survive an upgrade, or a
+                    // later uninstall can no longer restore them. Copied
+                    // unconditionally when present; install.ps1 validates it
+                    // downstream and aborts on a corrupt file.
+                    string oldWiringState = Path.Combine(
+                        Path.Combine(installDir, "build"), "wiring-state.json");
+                    if (File.Exists(oldWiringState))
+                    {
+                        string stagingBuild = Path.Combine(staging, "build");
+                        Directory.CreateDirectory(stagingBuild);
+                        File.Copy(oldWiringState, Path.Combine(stagingBuild, "wiring-state.json"), true);
+                    }
                     Directory.Move(installDir, backup);
                     backupResult = backup;
                 }
@@ -806,6 +880,79 @@ namespace BlitzNoAds
             }
         }
 
+        // Best-effort sweep of leftover staging/backup siblings from earlier
+        // runs. Callers hold the single-instance mutex and call before
+        // extracting, so every matching sibling is stale by construction.
+        internal static void CleanupStaleBackupSiblings(string installDir, Action<string> onLine)
+        {
+            try
+            {
+                string parentDir = Path.GetDirectoryName(Path.GetFullPath(installDir));
+                if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir)) { return; }
+                foreach (string dir in Directory.GetDirectories(parentDir))
+                {
+                    string name = Path.GetFileName(dir);
+                    bool stale = name.StartsWith(".blitznoads-backup-", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith(".blitznoads-staging-", StringComparison.OrdinalIgnoreCase);
+                    if (!stale) { continue; }
+                    try
+                    {
+                        Directory.Delete(dir, true);
+                        string message = "[setup] removed stale installer temp dir: " + dir;
+                        Console.WriteLine(message);
+                        if (onLine != null) { try { onLine(message); } catch { } }
+                    }
+                    catch (Exception ex)
+                    {
+                        string message = "[setup] WARNING: could not remove stale installer temp dir " + dir + ": " + ex.Message;
+                        Console.WriteLine(message);
+                        if (onLine != null) { try { onLine(message); } catch { } }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                string message = "[setup] WARNING: stale installer temp dir sweep failed: " + ex.Message;
+                Console.WriteLine(message);
+                if (onLine != null) { try { onLine(message); } catch { } }
+            }
+        }
+
+        // Reads .installer-prefs.json from an existing install. Absent or
+        // unreadable prefs yield the defaults (both choices on) and false.
+        internal static bool TryReadInstallerPrefs(string installDir, out bool desktopShortcut, out bool keepBlockingAfterUpdates)
+        {
+            desktopShortcut = true;
+            keepBlockingAfterUpdates = true;
+            try
+            {
+                string path = Path.Combine(installDir, ".installer-prefs.json");
+                if (!File.Exists(path)) { return false; }
+                string text = File.ReadAllText(path);
+                desktopShortcut = ReadPrefsBool(text, "desktopShortcut", true);
+                keepBlockingAfterUpdates = ReadPrefsBool(text, "keepBlockingAfterUpdates", true);
+                return true;
+            }
+            catch
+            {
+                desktopShortcut = true;
+                keepBlockingAfterUpdates = true;
+                return false;
+            }
+        }
+
+        private static bool ReadPrefsBool(string text, string field, bool defaultValue)
+        {
+            try
+            {
+                Match match = Regex.Match(
+                    text, "\"" + field + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                if (!match.Success) { return defaultValue; }
+                return string.Equals(match.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return defaultValue; }
+        }
+
         internal static bool WriteInstallerPrefs(string installDir, bool desktopShortcut, bool keepBlockingAfterUpdates, out string error)
         {
             error = null;
@@ -825,8 +972,13 @@ namespace BlitzNoAds
             }
         }
 
-        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine, bool nonInteractive, string backupPath)
+        // explicitChoices is true only for interactive (non-silent) runs: the
+        // explicit -SkipXxx:$false negatives then stop stale prefs copied from
+        // the previous install overriding the current choices. Silent updater
+        // runs pass false and install.ps1 applies the saved prefs itself.
+        internal static int RunInstaller(string installDir, string installScript, string logPath, bool skipDesktopShortcut, bool skipIfeo, Action<string> onLine, bool nonInteractive, string backupPath, bool explicitChoices)
         {
+            BackupCommitted = false;
             try
             {
             VerifyExtractedScripts(installDir);
@@ -841,8 +993,14 @@ namespace BlitzNoAds
             info.Arguments = "-NoProfile -ExecutionPolicy RemoteSigned";
             if (nonInteractive) { info.Arguments += " -NonInteractive"; }
             info.Arguments += " -File \"" + installScript + "\"";
+            // Explicit negative without a switch-false value: PowerShell 5.1
+            // cannot bind -SkipDesktopShortcut:$false from a native command
+            // line (the value arrives as a string and binding fails), so
+            // interactive runs pass the positive enable switches instead.
             if (skipDesktopShortcut) { info.Arguments += " -SkipDesktopShortcut"; }
+            else if (explicitChoices) { info.Arguments += " -EnableDesktopShortcut"; }
             if (skipIfeo) { info.Arguments += " -SkipIfeo"; }
+            else if (explicitChoices) { info.Arguments += " -EnableIfeo"; }
             info.WorkingDirectory = installDir;
             info.UseShellExecute = false;
             info.RedirectStandardOutput = true;
@@ -871,6 +1029,18 @@ namespace BlitzNoAds
                 process.ErrorDataReceived += handler;
                 process.Start();
                 ActiveProcess = process;
+                // Re-check right after the spawn assignment: a cancel that
+                // raced the start must kill the child it just missed, instead
+                // of being noticed only after the install already ran.
+                try
+                {
+                    ThrowIfCancelled();
+                }
+                catch (OperationCanceledException)
+                {
+                    KillProcessTree(process);
+                    throw;
+                }
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 int exitCode;
@@ -896,6 +1066,7 @@ namespace BlitzNoAds
                 if (exitCode == 0)
                 {
                     CommitExtractedPayload(backupPath, onLine);
+                    BackupCommitted = true;
                 }
                 else
                 {
@@ -1337,6 +1508,7 @@ namespace BlitzNoAds
         private bool _skipIfeo;
         private bool _completed;
         private bool _cancelTimedOut;
+        private bool _closeWhenCancelled;
         private Label _doneBody;
         private string _doneBaseText;
 
@@ -1357,6 +1529,7 @@ namespace BlitzNoAds
                     return;
                 }
                 ExitCode = 1;
+                _closeWhenCancelled = true;
                 e.Cancel = true;
                 RequestWorkerCancel();
                 return;
@@ -1562,11 +1735,18 @@ namespace BlitzNoAds
             optionsCaption.Location = new Point(x, 128);
             _optionsPanel.Controls.Add(optionsCaption);
 
-            _chkDesktop = new FluentCheckBox { Palette = _pal, Text = "Create desktop shortcut", Checked = true };
+            bool desktopShortcut = true;
+            bool keepBlockingAfterUpdates = true;
+            try
+            {
+                Setup.TryReadInstallerPrefs(_installDir, out desktopShortcut, out keepBlockingAfterUpdates);
+            }
+            catch { }
+            _chkDesktop = new FluentCheckBox { Palette = _pal, Text = "Create desktop shortcut", Checked = desktopShortcut };
             _chkDesktop.AccessibleName = "Create desktop shortcut Blitz (no ads)";
             MakeOptionCard(_optionsPanel, 154, _chkDesktop, "Adds a \"Blitz (no ads)\" shortcut to your desktop.");
 
-            _chkIfeo = new FluentCheckBox { Palette = _pal, Text = "Keep blocking after Blitz updates", Checked = true };
+            _chkIfeo = new FluentCheckBox { Palette = _pal, Text = "Keep blocking after Blitz updates", Checked = keepBlockingAfterUpdates };
             _chkIfeo.AccessibleName = "Keep ad blocking after Blitz updates";
             MakeOptionCard(_optionsPanel, 234, _chkIfeo, "Blitz relaunches after its own updates would otherwise skip the blocker.");
 
@@ -1746,7 +1926,11 @@ namespace BlitzNoAds
         private void WorkerDoWork(object sender, DoWorkEventArgs e)
         {
             BackgroundWorker worker = (BackgroundWorker)sender;
+            Setup.ActiveWorker = worker;
+            try
+            {
             string installDir = Setup.GetInstallDir();
+            Setup.CleanupStaleBackupSiblings(installDir, delegate(string line) { worker.ReportProgress(-1, "LOG:" + line); });
             Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("PayloadZip");
             if (payload == null) { throw new InvalidOperationException("Embedded payload missing (PayloadZip)."); }
             using (payload)
@@ -1778,13 +1962,24 @@ namespace BlitzNoAds
                     string trimmed = line.Trim();
                     if (trimmed.Length > 110) { trimmed = trimmed.Substring(0, 107) + "..."; }
                     worker.ReportProgress(-2, trimmed);
-                }, true, backupPath);
-                if (worker.CancellationPending)
+                }, true, backupPath, true);
+                // Success commit wins: a cancel arriving after the backup was
+                // committed (child already exited 0) is not a cancellation.
+                if (worker.CancellationPending && !Setup.BackupCommitted)
                 {
                     e.Cancel = true;
                     return;
                 }
                 e.Result = exitCode;
+            }
+            }
+            catch (OperationCanceledException)
+            {
+                e.Cancel = true;
+            }
+            finally
+            {
+                Setup.ActiveWorker = null;
             }
         }
 
@@ -1818,6 +2013,11 @@ namespace BlitzNoAds
             if (e.Cancelled)
             {
                 ExitCode = 1;
+                if (_closeWhenCancelled)
+                {
+                    Close();
+                    return;
+                }
                 ShowError((_cancelTimedOut
                     ? "Installation timed out after 10 minutes and was cancelled."
                     : "Installation cancelled.") +

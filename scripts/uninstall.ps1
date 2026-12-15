@@ -24,10 +24,15 @@ param(
     [string]$BlitzInstallDir = '',
     [string]$UninstallKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlitzNoAds',
     [string]$AppDir = '',
-    [switch]$SkipAppTreeRemoval
+    [switch]$SkipAppTreeRemoval,
+    [switch]$ElevatedRelaunch,
+    [switch]$WhatIf
 )
 
 $ErrorActionPreference = 'Stop'
+
+# -WhatIf is the dry-run alias: it must never mutate or elevate.
+$DryRun = $DryRun -or $WhatIf
 
 . (Join-Path $PSScriptRoot 'wiring_state.ps1')
 if ([string]::IsNullOrWhiteSpace($StatePath)) {
@@ -50,18 +55,26 @@ function Test-LauncherShortcutWiring {
 function Remove-TreeExceptFile {
     param(
         [string]$TreePath,
-        [string]$KeepFile
+        [string[]]$KeepFiles = @()
     )
-    $keepFull = ''
-    if (-not [string]::IsNullOrWhiteSpace($KeepFile)) {
-        $keepFull = [System.IO.Path]::GetFullPath($KeepFile)
+    $keepFullPaths = @()
+    foreach ($keepFile in @($KeepFiles)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$keepFile)) {
+            $keepFullPaths += [System.IO.Path]::GetFullPath([string]$keepFile)
+        }
     }
     foreach ($item in @(Get-ChildItem -LiteralPath $TreePath -Force -ErrorAction Stop)) {
         $itemFull = [System.IO.Path]::GetFullPath($item.FullName)
         if ($item.PSIsContainer) {
-            if (-not [string]::IsNullOrEmpty($keepFull) -and
-                $keepFull.StartsWith($itemFull.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-                Remove-TreeExceptFile -TreePath $item.FullName -KeepFile $keepFull
+            $containsKeep = $false
+            foreach ($keepFull in $keepFullPaths) {
+                if ($keepFull.StartsWith($itemFull.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $containsKeep = $true
+                    break
+                }
+            }
+            if ($containsKeep) {
+                Remove-TreeExceptFile -TreePath $item.FullName -KeepFiles $keepFullPaths
                 $remaining = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
                 if ($remaining.Count -eq 0) {
                     Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
@@ -71,9 +84,78 @@ function Remove-TreeExceptFile {
                 Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
             }
         }
-        elseif ($itemFull -ne $keepFull) {
+        elseif ($keepFullPaths -notcontains $itemFull) {
             Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
         }
+    }
+}
+
+function Test-CurrentPrincipalIsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return [bool]$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-BlitzNoAdsIfeoPresent {
+    param(
+        [string[]]$Roots
+    )
+    foreach ($root in @($Roots)) {
+        if ([string]::IsNullOrWhiteSpace([string]$root)) { continue }
+        $keyPath = Join-Path ([string]$root) 'Blitz.exe'
+        if (-not (Test-Path -LiteralPath $keyPath)) { continue }
+        $debugger = $null
+        try {
+            $debugger = [string](Get-ItemProperty -LiteralPath $keyPath -Name Debugger -ErrorAction Stop).Debugger
+        }
+        catch {
+            $debugger = $null
+        }
+        if (-not [string]::IsNullOrEmpty($debugger) -and $debugger -like '*BlitzNoAds*') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Stop-ProcessFromPidFile {
+    param(
+        [string]$Path,
+        [string]$Label
+    )
+    # Best-effort only: the first integer line of the pid file is the PID.
+    # Any failure is a warning and never fails the uninstall.
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return }
+        $pidText = ''
+        foreach ($line in @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+            $trimmed = ([string]$line).Trim()
+            if ($trimmed -match '^\d+$') {
+                $pidText = $trimmed
+                break
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($pidText)) {
+            Write-Warning "no pid found in ${Label} pid file (continuing): $Path"
+            return
+        }
+        $processId = [int]$pidText
+        if ($processId -le 0) { return }
+        try {
+            Stop-Process -Id $processId -Force -ErrorAction Stop
+            Write-Host "stopped $Label process $processId`: $Path"
+        }
+        catch {
+            Write-Warning "could not stop $Label process $processId (continuing): $($_.Exception.Message)"
+        }
+    }
+    catch {
+        Write-Warning "could not read $Label pid file $Path (continuing): $($_.Exception.Message)"
     }
 }
 
@@ -97,6 +179,8 @@ function Invoke-UninstallSelfCleanup {
         return
     }
 
+    # The tree is only touched after owning-key deletion is verified below.
+    $uninstallKeyOk = $true
     if (-not (Test-Path -LiteralPath $UninstallKeyPath)) {
         Write-Host "uninstall registry key not present: $UninstallKeyPath"
     }
@@ -116,16 +200,26 @@ function Invoke-UninstallSelfCleanup {
                 $ownerString -notlike '*uninstall.ps1*' -and
                 $ownerString -notlike '*BlitzNoAds*') {
                 Write-Warning "uninstall registry key belongs to another tool; left alone: $UninstallKeyPath ($ownerString)"
+                $uninstallKeyOk = $false
+                $script:failures++
             }
             else {
                 Remove-Item -LiteralPath $UninstallKeyPath -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $UninstallKeyPath) {
+                    throw "uninstall registry key still present after deletion: $UninstallKeyPath"
+                }
                 Write-Host "deleted uninstall registry key: $UninstallKeyPath"
             }
         }
         catch {
             Write-Warning "could not delete uninstall registry key $($UninstallKeyPath): $($_.Exception.Message)"
             $script:failures++
+            $uninstallKeyOk = $false
         }
+    }
+    if (-not $uninstallKeyOk) {
+        Write-Warning 'aborting self-cleanup: uninstall registry key was not deleted; app tree kept for retry'
+        return
     }
 
     $treePath = $AppDir
@@ -152,6 +246,26 @@ function Invoke-UninstallSelfCleanup {
         Write-Warning "refusing to delete app tree that looks like a source checkout: $treePath"
         return
     }
+    # Positive identification: an installed tree carries the wrapper config or
+    # wiring state (the state file is archived to wiring-state.restored-*
+    # before self-cleanup, so that archive counts as the same marker). A tree
+    # with source markers but no install markers is never deleted, unless the
+    # caller named the tree explicitly with -AppDir.
+    $treeBuildPath = Join-Path $treePath 'build'
+    $hasRestoredState = $false
+    if (Test-Path -LiteralPath $treeBuildPath) {
+        $hasRestoredState = @(Get-ChildItem -LiteralPath $treeBuildPath -Filter 'wiring-state.restored-*.json' -File -ErrorAction SilentlyContinue).Count -gt 0
+    }
+    $hasInstallMarker = (Test-Path -LiteralPath (Join-Path $treePath 'wrapper\wrapper.config.json')) -or
+        (Test-Path -LiteralPath (Join-Path $treeBuildPath 'wiring-state.json')) -or $hasRestoredState
+    $hasSourceMarkers = (Test-Path -LiteralPath (Join-Path $treePath 'pyproject.toml')) -and
+        (Test-Path -LiteralPath (Join-Path $treePath 'domains.txt'))
+    $explicitAppDir = -not [string]::IsNullOrWhiteSpace($AppDir)
+    if ($hasSourceMarkers -and -not $hasInstallMarker -and -not $explicitAppDir) {
+        Write-Warning "refusing to delete app tree without installed markers (source-tree markers present): $treePath"
+        $script:failures++
+        return
+    }
     $runningScript = $RunningScript
     if ([string]::IsNullOrWhiteSpace($runningScript)) {
         $runningScript = $PSCommandPath
@@ -169,15 +283,18 @@ function Invoke-UninstallSelfCleanup {
         return
     }
 
-    try {
-        Remove-TreeExceptFile -TreePath $treePath -KeepFile $runningFull
+    # Stop the update watcher and local proxy before any deletion so neither
+    # can restart or rewrite wiring mid-removal. Best-effort warnings only.
+    $treeParent = Split-Path -Parent $treePath
+    if (-not [string]::IsNullOrWhiteSpace($treeParent)) {
+        Stop-ProcessFromPidFile -Path (Join-Path $treeParent '.update-watch.lock') -Label 'update watcher'
     }
-    catch {
-        Write-Warning "could not delete app tree contents $($treePath): $($_.Exception.Message)"
-        $script:failures++
-        return
-    }
+    Stop-ProcessFromPidFile -Path (Join-Path $treeBuildPath '.update-watch.lock') -Label 'update watcher'
+    Stop-ProcessFromPidFile -Path (Join-Path $treeBuildPath 'local-proxy.pid') -Label 'local proxy'
 
+    # Schedule the detached deleter first: it sleeps, then removes whatever
+    # remains, including the keep-set files below once this process exited.
+    # Only after scheduling succeeded are tree contents deleted synchronously.
     try {
         $powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $escapedTree = $treePath.Replace("'", "''")
@@ -196,6 +313,81 @@ function Invoke-UninstallSelfCleanup {
     catch {
         Write-Warning "could not schedule app tree removal $($treePath): $($_.Exception.Message)"
         $script:failures++
+        return
+    }
+
+    # Keep the running uninstall script and its two siblings until the
+    # deleter confirmed above removes them after this process exits.
+    $keepScriptsDir = Split-Path -Parent $runningFull
+    $keepFiles = @(
+        $runningFull,
+        (Join-Path $keepScriptsDir 'wiring_state.ps1'),
+        (Join-Path $keepScriptsDir 'hosts_revert.ps1')
+    )
+    try {
+        Remove-TreeExceptFile -TreePath $treePath -KeepFiles $keepFiles
+    }
+    catch {
+        Write-Warning "could not delete app tree contents $($treePath): $($_.Exception.Message)"
+        $script:failures++
+    }
+}
+
+# --- elevation relaunch -------------------------------------------------------
+# The registered uninstall entry (Settings) launches this script unelevated,
+# but removing the HKLM IFEO debugger values needs admin. When a BlitzNoAds
+# IFEO value is present and this process is not an administrator, relaunch
+# elevated once - the -ElevatedRelaunch marker prevents loops - and exit with
+# the child exit code. Dry-run/what-if never elevates. The roots follow the
+# same override rule as the IFEO cleanup below: an explicit -IfeoRootPath is
+# the only root checked (hermetic tests), otherwise both HKLM views.
+$needsIfeoRoots = if ([string]::IsNullOrWhiteSpace($IfeoRootPath)) {
+    @(
+        'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options',
+        'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    )
+}
+else {
+    @($IfeoRootPath)
+}
+if (-not $ElevatedRelaunch -and -not $DryRun -and -not $WhatIf -and
+    -not (Test-CurrentPrincipalIsAdministrator) -and
+    (Test-BlitzNoAdsIfeoPresent -Roots $needsIfeoRoots)) {
+    $elevationPowershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $uninstallScriptPath = $PSCommandPath
+    if ([string]::IsNullOrWhiteSpace($uninstallScriptPath)) {
+        $uninstallScriptPath = $MyInvocation.MyCommand.Path
+    }
+    $relaunchArguments = '-NoProfile -ExecutionPolicy RemoteSigned -File "' + $uninstallScriptPath.Replace('"', '\"') + '"'
+    $relaunchArguments += ' -Base "' + $Base.Replace('"', '\"') + '"'
+    $relaunchArguments += ' -StatePath "' + $StatePath.Replace('"', '\"') + '"'
+    $relaunchArguments += ' -RunKey "' + $RunKey.Replace('"', '\"') + '"'
+    $relaunchArguments += ' -LauncherShortcutName "' + $LauncherShortcutName.Replace('"', '\"') + '"'
+    if (-not [string]::IsNullOrWhiteSpace($StartMenuDir)) {
+        $relaunchArguments += ' -StartMenuDir "' + $StartMenuDir.Replace('"', '\"') + '"'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($IfeoRootPath)) {
+        $relaunchArguments += ' -IfeoRootPath "' + $IfeoRootPath.Replace('"', '\"') + '"'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
+        $relaunchArguments += ' -BlitzInstallDir "' + $BlitzInstallDir.Replace('"', '\"') + '"'
+    }
+    $relaunchArguments += ' -UninstallKeyPath "' + $UninstallKeyPath.Replace('"', '\"') + '"'
+    if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
+        $relaunchArguments += ' -AppDir "' + $AppDir.Replace('"', '\"') + '"'
+    }
+    if ($RevertHosts) { $relaunchArguments += ' -RevertHosts' }
+    if ($SkipAppTreeRemoval) { $relaunchArguments += ' -SkipAppTreeRemoval' }
+    $relaunchArguments += ' -ElevatedRelaunch'
+    try {
+        $elevatedChild = Start-Process -FilePath $elevationPowershellExe -Verb RunAs `
+            -ArgumentList $relaunchArguments -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        Write-Host "elevated uninstall exited with code $($elevatedChild.ExitCode)"
+        exit $elevatedChild.ExitCode
+    }
+    catch {
+        Write-Warning "elevated uninstall relaunch failed: $($_.Exception.Message)"
+        exit 1
     }
 }
 
@@ -304,12 +496,75 @@ if (Test-Path -LiteralPath $StartMenuDir) {
 # Remove only IFEO Debugger values that point at BlitzNoAds: a value owned by
 # another tool must survive uninstall. The BlitzReal.exe hardlinks live in the
 # Blitz install directory and are deleted by exact name only.
-$blitzDir = if ([string]::IsNullOrWhiteSpace($BlitzInstallDir)) {
-    Join-Path $env:LOCALAPPDATA 'Programs\Blitz'
+function Resolve-UninstallBlitzInstallDir {
+    param(
+        [string]$ExplicitDir,
+        [string]$AppRootDir,
+        [string]$LocalAppDataDir
+    )
+    # Order: explicit -BlitzInstallDir, then the wrapper config InstallDir
+    # recorded at install time, then registry discovery (HKCU and HKLM
+    # Uninstall InstallLocation, both views), then the default. The winning
+    # source is logged for every resolution.
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitDir)) {
+        $resolved = $ExplicitDir.Trim().TrimEnd('\')
+        Write-Host "Blitz install dir (parameter): $resolved"
+        return $resolved
+    }
+    try {
+        $wrapperConfigPath = Join-Path $AppRootDir 'wrapper\wrapper.config.json'
+        if (Test-Path -LiteralPath $wrapperConfigPath) {
+            $wrapperConfig = Get-Content -LiteralPath $wrapperConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            $configDir = ([string]$wrapperConfig.InstallDir).Trim().TrimEnd('\')
+            if (-not [string]::IsNullOrWhiteSpace($configDir)) {
+                Write-Host "Blitz install dir (wrapper.config.json): $configDir"
+                return $configDir
+            }
+        }
+    }
+    catch {
+        Write-Warning "could not read wrapper config for Blitz install dir (continuing): $($_.Exception.Message)"
+    }
+    $candidate = ''
+    $uninstallRoots = @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKCU:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    foreach ($root in $uninstallRoots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        foreach ($subKey in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $subKey.PSPath -ErrorAction Stop
+                $location = ([string]$props.InstallLocation).Trim().Trim('"').TrimEnd('\')
+                if ([string]::IsNullOrWhiteSpace($location)) { continue }
+                if (Test-Path -LiteralPath (Join-Path $location 'Blitz.exe')) {
+                    Write-Host "Blitz install dir (registry): $location"
+                    return $location
+                }
+                if ([string]::IsNullOrEmpty($candidate) -and
+                    ([string]$props.DisplayName -like '*Blitz*') -and
+                    ($location -like '*\Blitz')) {
+                    $candidate = $location
+                }
+            }
+            catch {
+                continue
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+        Write-Host "Blitz install dir (registry): $candidate"
+        return $candidate
+    }
+    $resolvedDefault = Join-Path $LocalAppDataDir 'Programs\Blitz'
+    Write-Host "Blitz install dir (default): $resolvedDefault"
+    return $resolvedDefault
 }
-else {
-    $BlitzInstallDir
-}
+
+$uninstallAppRoot = Split-Path -Parent $Base
+$blitzDir = Resolve-UninstallBlitzInstallDir -ExplicitDir $BlitzInstallDir -AppRootDir $uninstallAppRoot -LocalAppDataDir $env:LOCALAPPDATA
 $ifeoRoots = if ([string]::IsNullOrWhiteSpace($IfeoRootPath)) {
     @(
         'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options',

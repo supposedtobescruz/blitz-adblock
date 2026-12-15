@@ -77,20 +77,27 @@ def _file_version_info(path):
 
 
 def _build(out_dir, *extra):
-    return _run(
-        [
-            POWERSHELL,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            BUILD_SCRIPT,
-            "-OutDir",
-            out_dir,
-        ]
-        + list(extra),
-        timeout=240,
-    )
+    # Test-hook builds: Setup/Clean only read BLITZ_NOADS_TEST_* overrides
+    # under BLITZ_NOADS_TEST_HOOKS, so every hermetic exe run needs -TestHooks
+    # passed through to csc. Guarded on the flag existing in the build script
+    # so this file stays green against a build script without it.
+    args = [
+        POWERSHELL,
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        BUILD_SCRIPT,
+        "-OutDir",
+        out_dir,
+    ]
+    try:
+        with open(BUILD_SCRIPT, encoding="utf-8") as fh:
+            if "TestHooks" in fh.read():
+                args.append("-TestHooks")
+    except OSError:
+        pass
+    return _run(args + list(extra), timeout=240)
 
 
 def _remove_test_keys(env):
@@ -158,6 +165,62 @@ def _prepare_installed_scripts(install_root, tamper_marker=None):
                 % tamper_marker.replace("'", "''")
             )
     return app_dir
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _com_available():
+    if not POWERSHELL:
+        return False
+    proc = _run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "New-Object -ComObject WScript.Shell | Out-Null; Write-Output OK",
+        ],
+        timeout=60,
+    )
+    return proc.returncode == 0 and "OK" in proc.stdout
+
+
+def _create_shortcut(lnk, target, arguments, working_directory, description):
+    script = "\n".join(
+        [
+            "$shell = New-Object -ComObject WScript.Shell",
+            "$shortcut = $shell.CreateShortcut(%s)" % _ps_quote(lnk),
+            "$shortcut.TargetPath = %s" % _ps_quote(target),
+            "$shortcut.Arguments = %s" % _ps_quote(arguments),
+            "$shortcut.WorkingDirectory = %s" % _ps_quote(working_directory),
+            "$shortcut.Description = %s" % _ps_quote(description),
+            "$shortcut.Save()",
+        ]
+    )
+    proc = _run(
+        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise AssertionError("shortcut creation failed: %s\n%s" % (proc.stdout, proc.stderr))
+
+
+def _read_shortcut(lnk):
+    script = (
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); "
+        "[pscustomobject]@{TargetPath=$s.TargetPath;Arguments=$s.Arguments} "
+        "| ConvertTo-Json -Compress" % _ps_quote(lnk)
+    )
+    proc = _run(
+        [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(proc.stdout + proc.stderr)
+    return json.loads(proc.stdout)
 
 
 @unittest.skipUnless(CSC, "in-box .NET Framework csc.exe is required")
@@ -633,6 +696,162 @@ class InstallerBuildTests(unittest.TestCase):
             finally:
                 _remove_test_keys(env)
 
+    def test_upgrade_preserves_wiring_state_and_uninstall_restores_seeded_shortcut(self):
+        # Issue #66/#88(i): an upgrade must carry build\wiring-state.json into
+        # the new tree byte-identical (parity with .installer-prefs.json), a
+        # later uninstall must restore the seeded shortcut from it, and stale
+        # staging/backup siblings from earlier runs are swept at startup.
+        if not _com_available():
+            self.skipTest("PowerShell with WScript.Shell COM is required")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "installer")
+            build = _build(out_dir, "-NoManifest")
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            version = _project_version()
+            exe = os.path.join(out_dir, "BlitzNoAds-Setup-%s.exe" % version)
+            clean_exe = os.path.join(out_dir, "BlitzNoAds-Clean-%s.exe" % version)
+
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            app_dir = os.path.join(install_root, "BlitzNoAds", "app")
+            parent_dir = os.path.dirname(app_dir)
+            stale_backup = os.path.join(parent_dir, ".blitznoads-backup-stale01")
+            stale_staging = os.path.join(parent_dir, ".blitznoads-staging-stale01")
+            for stale in (stale_backup, stale_staging):
+                os.makedirs(stale)
+                with open(os.path.join(stale, "leftover.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("stale")
+            try:
+                first = _run(
+                    [exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL
+                )
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                self.assertFalse(os.path.exists(stale_backup), "stale backup sibling not swept")
+                self.assertFalse(os.path.exists(stale_staging), "stale staging sibling not swept")
+
+                fake_exe = os.path.join(paths["blitz"], "Blitz.exe")
+                seeded_lnk = os.path.join(tmp, "shortcuts", "Blitz.lnk")
+                launcher = os.path.join(app_dir, "scripts", "launch_noads.ps1")
+                _create_shortcut(
+                    seeded_lnk,
+                    POWERSHELL,
+                    '-NoProfile -File "' + launcher + '"',
+                    paths["blitz"],
+                    "wired fake shortcut",
+                )
+                seeded_state = (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "shortcuts": [
+                                {
+                                    "path": seeded_lnk,
+                                    "targetPath": fake_exe,
+                                    "arguments": "--autostart",
+                                    "workingDirectory": paths["blitz"],
+                                    "iconLocation": fake_exe + ",0",
+                                    "description": "original fake shortcut",
+                                }
+                            ],
+                            "runValues": [],
+                        },
+                        indent=2,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                state_path = os.path.join(app_dir, "build", "wiring-state.json")
+                with open(state_path, "wb") as fh:
+                    fh.write(seeded_state)
+                seeded_prefs = b'{"desktopShortcut":true,"keepBlockingAfterUpdates":true}\r\n'
+                prefs_path = os.path.join(app_dir, ".installer-prefs.json")
+                with open(prefs_path, "wb") as fh:
+                    fh.write(seeded_prefs)
+
+                second = _run(
+                    [exe, "--silent"], timeout=300, env=env, stdin=subprocess.DEVNULL
+                )
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                with open(state_path, "rb") as fh:
+                    self.assertEqual(
+                        fh.read(), seeded_state, "wiring state changed across upgrade"
+                    )
+                with open(prefs_path, "rb") as fh:
+                    self.assertEqual(fh.read(), seeded_prefs)
+
+                clean = _run(
+                    [clean_exe, "--silent"],
+                    timeout=180,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+                restored = _read_shortcut(seeded_lnk)
+                self.assertEqual(
+                    os.path.normcase(str(Path(restored["TargetPath"]).resolve())),
+                    os.path.normcase(str(Path(fake_exe).resolve())),
+                )
+                self.assertEqual(restored["Arguments"], "--autostart")
+                self.assertFalse(os.path.isdir(app_dir), "Clean did not remove the app tree")
+            finally:
+                _remove_test_keys(env)
+
+    def test_clean_kills_watcher_and_proxy_from_pid_files(self):
+        # Issue #69 (Clean half): pid/lock files naming live helper processes
+        # are killed best-effort before the uninstall script runs and the app
+        # tree is deleted.
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_exe = self._build_clean_exe(tmp)
+            install_root = os.path.join(tmp, "localappdata")
+            os.makedirs(install_root)
+            env, paths = _make_clean_env(tmp, install_root)
+            env.pop("BLITZ_NOADS_CACHE_WIPE", None)
+            app_dir = _prepare_installed_scripts(install_root)
+            build_dir = os.path.join(app_dir, "build")
+            os.makedirs(build_dir)
+            watcher = subprocess.Popen(
+                [POWERSHELL, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            proxy = subprocess.Popen(
+                [POWERSHELL, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with open(
+                    os.path.join(os.path.dirname(app_dir), ".update-watch.lock"),
+                    "w",
+                    encoding="ascii",
+                ) as fh:
+                    fh.write("%d\n" % watcher.pid)
+                with open(
+                    os.path.join(build_dir, ".update-watch.lock"), "w", encoding="ascii"
+                ) as fh:
+                    fh.write("%d\n" % watcher.pid)
+                with open(
+                    os.path.join(build_dir, "local-proxy.pid"), "w", encoding="ascii"
+                ) as fh:
+                    fh.write("%d\n" % proxy.pid)
+
+                run = _run(
+                    [clean_exe, "--silent"],
+                    timeout=180,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertFalse(os.path.isdir(app_dir), "app tree still present")
+                for proc, label in ((watcher, "watcher"), (proxy, "proxy")):
+                    proc.wait(timeout=15)
+                    self.assertIsNotNone(proc.poll(), "%s process survived Clean" % label)
+            finally:
+                for proc in (watcher, proxy):
+                    if proc.poll() is None:
+                        proc.terminate()
+                _remove_test_keys(env)
+
     def _assert_exe_metadata(self, expected_products):
         version = _project_version()
         four_part = _four_part_version(version)
@@ -741,6 +960,107 @@ class InstallerSourceContractTests(unittest.TestCase):
             "RunUninstall(string scriptPath, string workingDirectory)\n",
             clean,
         )
+
+    def test_test_hook_gating_contracts(self):
+        # Every installer env read for install-dir/test overrides must sit
+        # inside a BLITZ_NOADS_TEST_HOOKS region so release builds (no define)
+        # cannot be redirected by the environment.
+        for rel in (
+            os.path.join("installer", "BlitzNoAdsSetup.cs"),
+            os.path.join("installer", "BlitzNoAdsClean.cs"),
+        ):
+            text = self._read(rel)
+            self.assertIn("#if BLITZ_NOADS_TEST_HOOKS", text, rel)
+            stack = []
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("#if"):
+                    stack.append("BLITZ_NOADS_TEST_HOOKS" in stripped)
+                elif stripped.startswith("#endif"):
+                    if stack:
+                        stack.pop()
+                elif (
+                    'GetEnvironmentVariable("BLITZ_NOADS_INSTALL_DIR")' in line
+                    or 'GetEnvironmentVariable("BLITZ_NOADS_TEST_' in line
+                ):
+                    self.assertTrue(
+                        any(stack),
+                        "%s:%d env read outside test-hook gate: %s" % (rel, lineno, line.strip()),
+                    )
+
+    def test_setup_prefs_cancel_and_sweep_contracts(self):
+        setup = self._read(os.path.join("installer", "BlitzNoAdsSetup.cs"))
+        clean = self._read(os.path.join("installer", "BlitzNoAdsClean.cs"))
+        # #71: prefs preset the GUI checkboxes, the console prompt default and
+        # the effective IFEO decision; interactive runs pass explicit
+        # negatives, silent runs pass neither switch.
+        self.assertIn("TryReadInstallerPrefs", setup)
+        self.assertIn("Checked = desktopShortcut", setup)
+        self.assertIn("Checked = keepBlockingAfterUpdates", setup)
+        self.assertIn("bool skipIfeo = !prefKeepBlockingAfterUpdates", setup)
+        self.assertIn(
+            "WriteInstallerPrefs(installDir, createDesktopShortcut, !skipIfeo", setup
+        )
+        # PS 5.1 cannot bind -SkipXxx:$false from a native command line, so
+        # the explicit negative is the positive enable switch (see the
+        # RunInstaller comment); install.ps1 honours it over saved prefs.
+        self.assertIn("-EnableDesktopShortcut", setup)
+        self.assertIn("-EnableIfeo", setup)
+        install = self._read(os.path.join("scripts", "install.ps1"))
+        self.assertIn("[switch]$EnableDesktopShortcut", install)
+        self.assertIn("[switch]$EnableIfeo", install)
+        self.assertIn("explicitChoices", setup)
+        # #83: committed flag, close-when-cancelled, bounded profile probe.
+        self.assertIn("BackupCommitted", setup)
+        self.assertIn("_closeWhenCancelled", setup)
+        self.assertIn("_closeWhenCancelled = true", setup)
+        self.assertIn("CleanupCommitted", clean)
+        self.assertIn("_closeWhenCancelled", clean)
+        self.assertNotIn("StandardOutput.ReadToEnd", setup)
+        self.assertNotIn("StandardOutput.ReadToEnd", clean)
+        # #88(i): stale sibling sweep before extraction.
+        self.assertIn("CleanupStaleBackupSiblings", setup)
+        self.assertIn(".blitznoads-backup-", setup)
+        self.assertIn(".blitznoads-staging-", setup)
+        # #88(ii): blitz dir resolution sources in Clean.
+        self.assertIn("wrapper.config.json", clean)
+        self.assertIn("ResolveBlitzInstallDirFromRegistry", clean)
+        self.assertIn("BlitzDirSource", clean)
+
+    def test_pid_kill_contracts(self):
+        # #69: watcher lock (new sibling + legacy build) and proxy pid file
+        # are killed from pid files in both Clean and uninstall.ps1.
+        clean = self._read(os.path.join("installer", "BlitzNoAdsClean.cs"))
+        uninstall = self._read(os.path.join("scripts", "uninstall.ps1"))
+        for text, name in ((clean, "Clean"), (uninstall, "uninstall.ps1")):
+            self.assertIn(".update-watch.lock", text, name)
+            self.assertIn("local-proxy.pid", text, name)
+        dispose = clean.index("KillBackgroundProcesses(targets)")
+        phase_one = clean.index("Running the uninstall script")
+        self.assertLess(dispose, phase_one, "Clean must kill helpers before uninstall.ps1")
+
+    def test_uninstall_elevation_and_self_cleanup_contracts(self):
+        uninstall = self._read(os.path.join("scripts", "uninstall.ps1"))
+        # #67: self-elevation with marker, both HKLM views, child exit code.
+        self.assertIn("[switch]$ElevatedRelaunch", uninstall)
+        self.assertIn("-Verb RunAs", uninstall)
+        self.assertIn("WindowsBuiltInRole]::Administrator", uninstall)
+        self.assertIn("exit $elevatedChild.ExitCode", uninstall)
+        self.assertIn("-ElevatedRelaunch", uninstall)
+        self.assertIn("not $DryRun", uninstall)
+        self.assertIn("not $WhatIf", uninstall)
+        # #84: deleter is scheduled before contents are deleted, and the
+        # wiring/hosts helpers stay in the keep-set until then.
+        self.assertIn("wiring_state.ps1", uninstall)
+        self.assertIn("hosts_revert.ps1", uninstall)
+        cleanup = uninstall[uninstall.index("function Invoke-UninstallSelfCleanup"):]
+        scheduled = cleanup.index("scheduled app tree removal")
+        deleted = cleanup.index("Remove-TreeExceptFile -TreePath $treePath -KeepFiles")
+        self.assertLess(scheduled, deleted)
+        self.assertIn("still present after deletion", cleanup)
+        # #68: source-tree refusal without install markers.
+        self.assertIn("without installed markers", uninstall)
+        self.assertIn("wrapper\\wrapper.config.json", uninstall)
 
     def test_setup_partial_success_contracts(self):
         setup = self._read(os.path.join("installer", "BlitzNoAdsSetup.cs"))
