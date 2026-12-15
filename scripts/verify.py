@@ -89,11 +89,17 @@ def kill_blitz(timeout: int = 15) -> None:
     # app; killing only one leaves a second instance behind (single-instance
     # lock and the relaunch races that follow).
     for name in BLITZ_IMAGE_NAMES:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/IM", name],
-            capture_output=True,
-            timeout=timeout,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/IM", name],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(
+                f"WARNING: taskkill for {name} failed (continuing): {exc}",
+                file=sys.stderr,
+            )
     for _ in range(20):
         running = [name for name in BLITZ_IMAGE_NAMES if _image_running(name)]
         if not running:
@@ -102,12 +108,19 @@ def kill_blitz(timeout: int = 15) -> None:
 
 
 def _image_running(name: str) -> bool:
-    out = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    ).stdout
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq %s" % name, "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"WARNING: tasklist for {name} failed (continuing): {exc}",
+            file=sys.stderr,
+        )
+        return False
     return name.lower() in out.lower()
 
 

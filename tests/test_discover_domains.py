@@ -210,6 +210,13 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(row["cookies"], 3)
         self.assertEqual(row["hosts"], ["ck.silvermob.com", "silvermob.com"])
 
+    def test_public_suffix_hosts_are_not_candidates_but_stay_observed(self):
+        cookies = {"co.uk": 7, "ads.example.com": 2}
+        result = discover_domains.classify(cookies, {}, [], set(), set())
+        self.assertIsNone(candidate_by_domain(result, "co.uk"))
+        self.assertIsNotNone(candidate_by_domain(result, "example.com"))
+        self.assertEqual(result["summary"]["observed_hosts"], 2)
+
     def test_suggestion_tiers(self):
         cookies = {
             "upstream-one.com": 1,
@@ -281,6 +288,36 @@ class MainTests(unittest.TestCase):
         self.assertIn("## REVIEW", text)
         self.assertIn("## WEAK-REVIEW", text)
         self.assertIn("stale.example.com", text)
+
+    def test_out_aliasing_an_input_exits_2_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(tmp)
+            with open(fixture.domains, encoding="utf-8") as fh:
+                before = fh.read()
+            # Alias via a symlinked-style ".." path and via the plain path.
+            alias = os.path.join(tmp, "sub", "..", "domains.txt")
+            code, _ = self._run(fixture, "--out", alias)
+            self.assertEqual(code, 2)
+            with open(fixture.domains, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before)
+
+            code, _ = self._run(fixture, "--out", fixture.netlog)
+            self.assertEqual(code, 2)
+
+            allowlist = os.path.join(tmp, "allow.txt")
+            _write(allowlist, "example.org\n")
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = discover_domains.main([
+                    "--cookies", fixture.cookies,
+                    "--netlog", fixture.netlog,
+                    "--domains", fixture.domains,
+                    "--allowlist", allowlist,
+                    "--out", allowlist,
+                ])
+            self.assertEqual(code, 2)
+            with open(allowlist, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "example.org\n")
 
     def test_missing_cookies_db_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:

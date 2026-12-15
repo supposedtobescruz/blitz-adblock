@@ -77,18 +77,29 @@ function Get-HostsFileData {
     }
 
     $lines = New-Object System.Collections.Generic.List[string]
-    if ($text.Length -gt 0) {
-        $parts = [regex]::Split($text, "\r\n|\n|\r")
-        if ($parts.Count -ge 2 -and $parts[$parts.Count - 1] -eq '') {
-            $parts = $parts[0..($parts.Count - 2)]
+    $rawLines = New-Object System.Collections.Generic.List[string]
+    $pos = 0
+    while ($pos -lt $text.Length) {
+        $nextBreak = $text.IndexOfAny([char[]]@([char]13, [char]10), $pos)
+        if ($nextBreak -lt 0) {
+            $rawLines.Add($text.Substring($pos))
+            $pos = $text.Length
+            break
         }
-        foreach ($part in $parts) {
-            $lines.Add($part)
+        $end = $nextBreak + 1
+        if ($text[$nextBreak] -eq [char]13 -and $end -lt $text.Length -and $text[$end] -eq [char]10) {
+            $end++
         }
+        $rawLines.Add($text.Substring($pos, $end - $pos))
+        $pos = $end
+    }
+    foreach ($rawLine in $rawLines) {
+        $lines.Add(($rawLine -replace '(\r\n|\r|\n)$', ''))
     }
 
     return [pscustomobject]@{
         Lines    = $lines
+        RawLines = $rawLines
         Encoding = $encoding
         NewLine  = $newLine
     }
@@ -98,14 +109,13 @@ function Set-HostsFileContent {
     param(
         [string]$Path,
         $Lines,
-        $Encoding,
-        [string]$NewLine
+        $Encoding
     )
 
-    $text = [string]::Join($NewLine, [string[]]$Lines)
-    if ($Lines.Count -gt 0) {
-        $text += $NewLine
-    }
+    # Entries carry their own terminators verbatim (or none at EOF), so the
+    # write is a plain concatenation: mixed endings and a missing final
+    # newline survive untouched.
+    $text = [string]::Concat([string[]]$Lines)
     # Atomic write: stage beside the target, then replace/move over it in one
     # filesystem operation so an interrupted write never truncates hosts.
     $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -176,7 +186,8 @@ try {
     $kept = New-Object System.Collections.Generic.List[string]
     $inBlock = $false
     $blockFound = $false
-    foreach ($line in $hosts.Lines) {
+    foreach ($rawLine in $hosts.RawLines) {
+        $line = $rawLine -replace '(\r\n|\r|\n)$', ''
         if (-not $inBlock -and $line -match $beginPattern) {
             $inBlock = $true
             $blockFound = $true
@@ -188,7 +199,7 @@ try {
             }
             continue
         }
-        $kept.Add($line)
+        $kept.Add($rawLine)
     }
     if ($inBlock) {
         throw "Managed block marker '$begin' has no matching '$end'; aborted without changing $HostsPath."
@@ -204,7 +215,7 @@ try {
     New-Item -ItemType Directory -Force -Path $Base | Out-Null
     $backup = New-HostsBackup -Path $HostsPath -Base $Base
 
-    Set-HostsFileContent -Path $HostsPath -Lines $kept -Encoding $hosts.Encoding -NewLine $hosts.NewLine
+    Set-HostsFileContent -Path $HostsPath -Lines $kept -Encoding $hosts.Encoding
     Remove-OldHostsBackup -Base $Base -Keep 5
 
     $isSystemHosts = $false

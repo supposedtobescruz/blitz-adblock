@@ -623,6 +623,20 @@ class ChunkedTrackerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tracker.feed(b"zz\r\n")
 
+    def test_end_offset_reports_consumed_prefix_with_overshoot(self):
+        tracker = local_proxy.ChunkedTracker()
+        body = b"4\r\nWiki\r\n0\r\nX-Trailer: y\r\n\r\n"
+        self.assertTrue(tracker.feed(body + b"OVERSHOOT"))
+        self.assertEqual(tracker.end_offset, len(body))
+        self.assertEqual(body[: tracker.end_offset], body)
+
+    def test_end_offset_across_split_feeds(self):
+        tracker = local_proxy.ChunkedTracker()
+        self.assertFalse(tracker.feed(b"4\r\nWi"))
+        self.assertTrue(tracker.feed(b"ki\r\n0\r\n\r\nTAIL"))
+        self.assertEqual(tracker.total_fed, len(b"4\r\nWiki\r\n0\r\n\r\nTAIL"))
+        self.assertEqual(tracker.end_offset, len(b"4\r\nWiki\r\n0\r\n\r\n"))
+
 
 class QueueSocket:
     def __init__(self, chunks):
@@ -979,6 +993,136 @@ class ProtocolIntegrationTests(unittest.TestCase):
         expected = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
         self.assertIn(expected, origin.last_request)
 
+    def test_bad_connect_authorities_are_400_not_dropped(self):
+        proxy = self._start_proxy()
+        bad_targets = [
+            "example.com:abc",
+            "example.com:-1",
+            "example.com:0",
+            "example.com:99999",
+            "example.com:80junk",
+            "::1:443",
+            "[::1",
+            "[::1]junk",
+            "example.com:",
+        ]
+        for target in bad_targets:
+            with self.subTest(target=target):
+                response = self._send(
+                    proxy,
+                    ("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (target, target)).encode("ascii"),
+                )
+                self.assertIn(b"400 Bad Request", response)
+
+    def test_bad_absolute_form_authorities_are_400(self):
+        proxy = self._start_proxy()
+        for target in (
+            "http://127.0.0.1:99999/x",
+            "http://127.0.0.1:abc/x",
+            "http://[::1/x",
+        ):
+            with self.subTest(target=target):
+                response = self._send(
+                    proxy,
+                    ("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" % target).encode("ascii"),
+                )
+                self.assertIn(b"400 Bad Request", response)
+
+    def test_bad_host_header_authority_is_400(self):
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            b"GET /x HTTP/1.1\r\nHost: example.com:99999\r\n\r\n",
+        )
+        self.assertIn(b"400 Bad Request", response)
+
+    def test_hop_by_hop_headers_dropped_for_origin(self):
+        origin = self._start_origin(mode="http")
+        proxy = self._start_proxy()
+        response = self._send(
+            proxy,
+            ("GET http://127.0.0.1:%d/x HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%d\r\n"
+             "Connection: X-Secret-Hop, close\r\n"
+             "X-Secret-Hop: leak\r\n"
+             "X-Keep: yes\r\n"
+             "Proxy-Connection: keep-alive\r\n\r\n" % (origin.port, origin.port)
+             ).encode("ascii"),
+        )
+        self.assertIn(b"200 OK", response)
+        forwarded = origin.last_request.lower()
+        self.assertNotIn(b"x-secret-hop", forwarded)
+        self.assertNotIn(b"leak", forwarded)
+        self.assertNotIn(b"\r\nconnection:", forwarded)
+        self.assertNotIn(b"proxy-connection", forwarded)
+        self.assertIn(b"x-keep: yes", forwarded)
+
+    def test_chunked_request_overshoot_is_truncated(self):
+        origin = self._start_origin(mode="chunked-echo")
+        proxy = self._start_proxy()
+        sock = _connect(proxy.port)
+        try:
+            head = (
+                "POST http://127.0.0.1:%d/upload HTTP/1.1\r\n"
+                "Host: 127.0.0.1:%d\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n" % (origin.port, origin.port)
+            ).encode("ascii")
+            sock.sendall(head + b"4\r\nWiki\r\n0\r\n\r\nOVERSHOOT")
+            response = _recv_all(sock)
+        finally:
+            sock.close()
+        self.assertIn(b"200 OK", response)
+        self.assertIn(b"4\r\nWiki\r\n0\r\n\r\n", origin.last_request)
+        self.assertNotIn(b"OVERSHOOT", origin.last_request)
+
+    def test_identity_probe_and_pidfile(self):
+        proxy = self._start_proxy()
+        pidfile = os.path.join(self.tmp.name, "local-proxy.pid")
+        with open(pidfile, encoding="ascii") as fh:
+            self.assertEqual(int(fh.read().strip()), proxy.proc.pid)
+        identity_path = os.path.join(self.tmp.name, "proxy-identity.txt")
+        with open(identity_path, encoding="ascii") as fh:
+            identity_port, nonce = fh.read().strip().split()
+        self.assertEqual(int(identity_port), proxy.port)
+        self.assertTrue(nonce)
+
+        def probe(headers):
+            sock = _connect(proxy.port)
+            try:
+                sock.sendall(
+                    b"GET /blitznoads-identity HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n" + headers + b"Connection: close\r\n\r\n"
+                )
+                return _recv_all(sock)
+            finally:
+                sock.close()
+
+        ok = probe(("X-BlitzNoAds-Nonce: %s\r\n" % nonce).encode("ascii"))
+        self.assertIn(b"200", ok)
+        self.assertIn(("X-BlitzNoAds-Nonce: %s" % nonce).encode("ascii"), ok)
+        wrong = probe(b"X-BlitzNoAds-Nonce: wrongnonce\r\n")
+        self.assertIn(b"403", wrong)
+        self.assertNotIn(nonce.encode("ascii"), wrong)
+        missing = probe(b"")
+        self.assertIn(b"403", missing)
+
+    def test_pidfile_and_identity_removed_on_clean_exit(self):
+        proxy = ProxyProcess(
+            self.tmp.name, ["--no-watch", "--max-seconds", "1.5"]
+        )
+        self.proxy = proxy
+        pidfile = os.path.join(self.tmp.name, "local-proxy.pid")
+        identity_path = os.path.join(self.tmp.name, "proxy-identity.txt")
+        self.assertTrue(os.path.exists(pidfile))
+        self.assertTrue(os.path.exists(identity_path))
+        deadline = time.monotonic() + 10.0
+        while proxy.proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIsNotNone(proxy.proc.poll())
+        self.assertFalse(os.path.exists(pidfile))
+        self.assertFalse(os.path.exists(identity_path))
+
     def test_half_close_relays_late_origin_reply(self):
         origin = self._start_origin(mode="halfclose")
         proxy = self._start_proxy()
@@ -1102,6 +1246,31 @@ class FramingRelayTests(unittest.TestCase):
         self.assertEqual(client.data, head + body)
         self.assertEqual(upstream.chunks, [b"never-read"])
 
+    def test_100_continue_then_final_response(self):
+        first = b"HTTP/1.1 100 Continue\r\n\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        _upstream, client = self._relay([first + final])
+        self.assertEqual(client.data, first + final)
+
+    def test_103_then_final_response_split_chunks(self):
+        first = b"HTTP/1.1 103 Early Hints\r\nLink: </x.css>\r\n\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        upstream, client = self._relay([first[:10], first[10:] + final, b"never"])
+        self.assertEqual(client.data, first + final)
+        self.assertEqual(upstream.chunks, [b"never"])
+
+    def test_101_is_terminal_and_relays_until_eof(self):
+        head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: ws\r\n\r\n"
+        _upstream, client = self._relay([head + b"ab", b"cd"])
+        self.assertEqual(client.data, head + b"abcd")
+
+    def test_chunked_response_overshoot_is_truncated(self):
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        body = b"5\r\nhello\r\n0\r\n\r\n"
+        _upstream, client = self._relay([head + body + b"OVERSHOOT"])
+        self.assertEqual(client.data, head + body)
+        self.assertNotIn(b"OVERSHOOT", client.data)
+
     def test_unframed_response_relays_until_eof(self):
         head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
         _upstream, client = self._relay([head + b"ab", b"cd"])
@@ -1135,6 +1304,75 @@ class FramingRelayTests(unittest.TestCase):
                 except OSError:
                     pass
             thread.join(timeout=3)
+
+
+class AuthorityParserTests(unittest.TestCase):
+    def test_valid_authorities(self):
+        cases = [
+            ("example.com", 80, ("example.com", 80)),
+            ("example.com:8080", 80, ("example.com", 8080)),
+            ("[::1]", 443, ("::1", 443)),
+            ("[2001:db8::1]:8443", 443, ("2001:db8::1", 8443)),
+            ("127.0.0.1:9000", 80, ("127.0.0.1", 9000)),
+        ]
+        for value, default, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(local_proxy.parse_authority(value, default), expected)
+                self.assertEqual(local_proxy.split_host_port(value, default), expected)
+
+    def test_invalid_authorities_rejected(self):
+        cases = [
+            "",
+            "example.com:",
+            "example.com:abc",
+            "example.com:-1",
+            "example.com:+80",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:99999",
+            "example.com:80x",
+            "example.com:80}junk",
+            "::1:443",
+            "2001:db8::1",
+            "[::1",
+            "::1]",
+            "[::1]junk",
+            "[::1]:80junk",
+            "[]:80",
+            "[not-an-ip]:80",
+            "example.com/path",
+            "user@example.com:80",
+            "exam ple.com:80",
+            ":80",
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    local_proxy.parse_authority(value, 80)
+
+
+class IdnaDomainTests(unittest.TestCase):
+    def test_load_suffixes_idna_encodes_idn_rules(self):
+        import make_pac
+        exact, _wildcard, _exception = make_pac.load_suffixes()
+        self.assertIn("xn--aroport-bya.ci", exact)
+        self.assertIn("xn--55qx5d.cn", exact)
+        self.assertTrue(make_pac.is_public_suffix("xn--aroport-bya.ci"))
+        self.assertEqual(
+            make_pac.registrable_domain("ads.xn--aroport-bya.ci"),
+            "ads.xn--aroport-bya.ci",
+        )
+        self.assertEqual(
+            make_pac.registrable_domain("ads.xn--55qx5d.cn"),
+            "ads.xn--55qx5d.cn",
+        )
+
+    def test_proxy_domains_idna_encoded_and_reject_on_error(self):
+        filt = local_proxy.DomainFilter(["münchen.de"])
+        self.assertIn("xn--mnchen-3ya.de", filt.domains)
+        self.assertTrue(filt.is_blocked("münchen.de"))
+        self.assertTrue(filt.is_blocked("xn--mnchen-3ya.de"))
+        self.assertTrue(filt.is_blocked("www.münchen.de"))
 
 
 class LoggerStdoutTests(unittest.TestCase):

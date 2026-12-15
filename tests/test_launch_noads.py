@@ -210,14 +210,18 @@ class MultiInstancePacDecisionTests(unittest.TestCase):
     def test_any_pacless_or_stale_instance_needs_restart(self):
         source = _read_launcher()
         switch_fn = extract_function(source, "Test-CommandLineHasProxySwitch")
+        value_fn = extract_function(source, "Get-ProxyPacUrlFromCommandLine")
         decision_fn = extract_function(source, "Test-BlitzInstancesNeedPacRestart")
+        curr_url = "data:application/x-ns-proxy-autoconfig,abc"
         pac_line = (
             "'--proxy-pac-url=\"data:application/x-ns-proxy-autoconfig,abc\""
             " --disable-quic'"
         )
         snippet = [
             switch_fn,
+            value_fn,
             decision_fn,
+            "$pacUrl = " + _ps_quote(curr_url),
             "$pacWritten = New-Object DateTime 2026, 6, 1, 0, 0, 0",
             # Oldest PAC'd and fresh at PAC time; youngest has no PAC at all.
             "$oldestPac = [pscustomobject]@{ ProcessId = 111; "
@@ -233,14 +237,32 @@ class MultiInstancePacDecisionTests(unittest.TestCase):
             "$stalePac = [pscustomobject]@{ ProcessId = 224; "
             "CommandLine = " + pac_line + "; "
             "CreationDate = New-Object DateTime 2026, 1, 1, 0, 0, 0 }",
+            # Fresh but carrying a different PAC URL value than the current one.
+            "$wrongPac = [pscustomobject]@{ ProcessId = 225; "
+            "CommandLine = '--proxy-pac-url=\"data:application/x-ns-proxy-autoconfig,OTHER\" --disable-quic'; "
+            "CreationDate = New-Object DateTime 2026, 6, 3, 0, 0, 0 }",
+            # Fresh, matching URL as a bare (unquoted) token.
+            "$barePac = [pscustomobject]@{ ProcessId = 226; "
+            "CommandLine = '--proxy-pac-url=data:application/x-ns-proxy-autoconfig,abc --disable-quic'; "
+            "CreationDate = New-Object DateTime 2026, 6, 3, 0, 0, 0 }",
             "Write-Output ('MIXED:' + (Test-BlitzInstancesNeedPacRestart "
-            "@($oldestPac, $youngestPacless) $pacWritten))",
+            "@($oldestPac, $youngestPacless) $pacWritten $pacUrl))",
             "Write-Output ('ALLFRESH:' + (Test-BlitzInstancesNeedPacRestart "
-            "@($oldestPac, $youngestPac) $pacWritten))",
+            "@($oldestPac, $youngestPac) $pacWritten $pacUrl))",
             "Write-Output ('STALE:' + (Test-BlitzInstancesNeedPacRestart "
-            "@($stalePac) $pacWritten))",
+            "@($stalePac) $pacWritten $pacUrl))",
             "Write-Output ('NONE:' + (Test-BlitzInstancesNeedPacRestart "
-            "@() $pacWritten))",
+            "@() $pacWritten $pacUrl))",
+            "Write-Output ('WRONGURL:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($wrongPac) $pacWritten $pacUrl))",
+            "Write-Output ('BAREURL:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($barePac) $pacWritten $pacUrl))",
+            # Update applied this launch: a correctly-PAC'd stale instance is
+            # kept, a PAC-less one still restarts.
+            "Write-Output ('UPDSTALE:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($stalePac) $pacWritten $pacUrl $true))",
+            "Write-Output ('UPDPACLESS:' + (Test-BlitzInstancesNeedPacRestart "
+            "@($youngestPacless) $pacWritten $pacUrl $true))",
         ]
         with tempfile.TemporaryDirectory() as tmp:
             result = _run_snippet(tmp, snippet)
@@ -249,6 +271,10 @@ class MultiInstancePacDecisionTests(unittest.TestCase):
         self.assertEqual(_output_line(result.stdout, "ALLFRESH:"), "False")
         self.assertEqual(_output_line(result.stdout, "STALE:"), "True")
         self.assertEqual(_output_line(result.stdout, "NONE:"), "False")
+        self.assertEqual(_output_line(result.stdout, "WRONGURL:"), "True")
+        self.assertEqual(_output_line(result.stdout, "BAREURL:"), "False")
+        self.assertEqual(_output_line(result.stdout, "UPDSTALE:"), "False")
+        self.assertEqual(_output_line(result.stdout, "UPDPACLESS:"), "True")
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")
@@ -256,43 +282,169 @@ class MultiInstanceProxyDecisionTests(unittest.TestCase):
     """Reuse requires a live local proxy on every instance."""
 
     def test_instance_live_proxy_check(self):
+        import socket
+        import threading
+
         source = _read_launcher()
         loopback_fn = extract_function(source, "Test-LoopbackPort")
         switch_fn = extract_function(source, "Test-CommandLineHasProxySwitch")
+        identity_fn = extract_function(source, "Get-ProxyIdentityInfo")
+        probe_fn = extract_function(source, "Test-ProxyIdentity")
         live_fn = extract_function(source, "Test-BlitzInstanceHasLiveProxy")
-        snippet = [
-            loopback_fn,
-            switch_fn,
-            live_fn,
-            "$listener = New-Object System.Net.Sockets.TcpListener("
-            "[System.Net.IPAddress]::Loopback, 0)",
-            "$listener.Start()",
-            "$port = $listener.LocalEndpoint.Port",
-            "$live = [pscustomobject]@{ ProcessId = 111; "
-            "CommandLine = ('--proxy-server=127.0.0.1:' + $port + ' --disable-quic') }",
-            # A just-released ephemeral port is dead (port 9 may accept
-            # connections on some machines, so never assume it is closed).
-            "$probe = New-Object System.Net.Sockets.TcpListener("
-            "[System.Net.IPAddress]::Loopback, 0)",
-            "$probe.Start()",
-            "$deadPort = $probe.LocalEndpoint.Port",
-            "$probe.Stop()",
-            "$dead = [pscustomobject]@{ ProcessId = 222; "
-            "CommandLine = ('--proxy-server=127.0.0.1:' + $deadPort + ' --disable-quic') }",
-            "$pacless = [pscustomobject]@{ ProcessId = 333; "
-            "CommandLine = '--disable-quic' }",
-            "Write-Output ('LIVE:' + (Test-BlitzInstanceHasLiveProxy $live))",
-            "Write-Output ('NOPROXY:' + (Test-BlitzInstanceHasLiveProxy $pacless))",
-            "$listener.Stop()",
-            "Write-Output ('DEADPORT:' + (Test-BlitzInstanceHasLiveProxy $dead))",
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            result = _run_snippet(tmp, snippet)
+        nonce = "testnonce123"
+        stop = threading.Event()
+
+        identity_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        identity_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        identity_sock.bind(("127.0.0.1", 0))
+        identity_sock.listen(8)
+        identity_sock.settimeout(0.2)
+        live_port = identity_sock.getsockname()[1]
+
+        def serve_identity():
+            while not stop.is_set():
+                try:
+                    conn, _addr = identity_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(3)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    match = re.search(br"X-BlitzNoAds-Nonce:\s*([^\r\n]+)", data, re.I)
+                    echoed = match.group(1).decode("ascii") if match else "none"
+                    conn.sendall(
+                        ("HTTP/1.1 200 OK\r\nX-BlitzNoAds-Nonce: %s\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n" % echoed
+                         ).encode("ascii")
+                    )
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve_identity, daemon=True)
+        thread.start()
+
+        plain_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        plain_sock.bind(("127.0.0.1", 0))
+        plain_sock.listen(4)
+        plain_port = plain_sock.getsockname()[1]
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                identity_file = os.path.join(tmp, "proxy-identity.txt")
+                with open(identity_file, "w", encoding="ascii") as fh:
+                    fh.write("%d %s\n" % (live_port, nonce))
+                plain_identity = os.path.join(tmp, "plain-identity.txt")
+                with open(plain_identity, "w", encoding="ascii") as fh:
+                    fh.write("%d %s\n" % (plain_port, nonce))
+                mismatch_identity = os.path.join(tmp, "mismatch.txt")
+                with open(mismatch_identity, "w", encoding="ascii") as fh:
+                    fh.write("%d %s\n" % (plain_port, nonce))
+                snippet = [
+                    loopback_fn,
+                    switch_fn,
+                    identity_fn,
+                    probe_fn,
+                    live_fn,
+                    "$live = [pscustomobject]@{ ProcessId = 111; "
+                    "CommandLine = " + _ps_quote("--proxy-server=127.0.0.1:%d --disable-quic" % live_port) + " }",
+                    "$plain = [pscustomobject]@{ ProcessId = 222; "
+                    "CommandLine = " + _ps_quote("--proxy-server=127.0.0.1:%d --disable-quic" % plain_port) + " }",
+                    "$pacless = [pscustomobject]@{ ProcessId = 333; "
+                    "CommandLine = '--disable-quic' }",
+                    "Write-Output ('LIVE:' + (Test-BlitzInstanceHasLiveProxy $live " + _ps_quote(identity_file) + "))",
+                    "Write-Output ('PLAIN:' + (Test-BlitzInstanceHasLiveProxy $plain " + _ps_quote(plain_identity) + "))",
+                    "Write-Output ('MISMATCH:' + (Test-BlitzInstanceHasLiveProxy $live " + _ps_quote(mismatch_identity) + "))",
+                    "Write-Output ('NOPROXY:' + (Test-BlitzInstanceHasLiveProxy $pacless " + _ps_quote(identity_file) + "))",
+                    "Write-Output ('LEGACY:' + (Test-BlitzInstanceHasLiveProxy $live))",
+                ]
+                result = _run_snippet(tmp, snippet)
+        finally:
+            stop.set()
+            identity_sock.close()
+            plain_sock.close()
+            thread.join(timeout=3)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_output_line(result.stdout, "LIVE:"), "True")
+        self.assertEqual(_output_line(result.stdout, "PLAIN:"), "False")
+        self.assertEqual(_output_line(result.stdout, "MISMATCH:"), "False")
         self.assertEqual(_output_line(result.stdout, "NOPROXY:"), "False")
-        # The released ephemeral port is not listening in this snippet.
-        self.assertEqual(_output_line(result.stdout, "DEADPORT:"), "False")
+        self.assertEqual(_output_line(result.stdout, "LEGACY:"), "True")
+
+
+@unittest.skipUnless(POWERSHELL, "PowerShell not available")
+class WatcherModeTakeoverTests(unittest.TestCase):
+    """Launcher side: a live watcher in the other mode is stopped first."""
+
+    def _call_helper(self, tmp, lock_path, desired_mode):
+        source = _read_launcher()
+        fn = extract_function(source, "Stop-WatcherWithDifferentMode")
+        result = _run_snippet(
+            tmp,
+            [
+                fn,
+                "Stop-WatcherWithDifferentMode " + _ps_quote(lock_path) + " " + _ps_quote(desired_mode),
+                "Write-Output 'DONE'",
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DONE", result.stdout)
+
+    def _wait_dead(self, proc, timeout=15.0):
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return True
+            _time.sleep(0.1)
+        return False
+
+    def test_different_mode_watcher_is_killed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"]
+            )
+            try:
+                lock = os.path.join(tmp, ".update-watch.lock")
+                with open(lock, "w", encoding="ascii") as fh:
+                    fh.write("%d proxy\n" % dummy.pid)
+                self._call_helper(tmp, lock, "pac")
+                self.assertTrue(self._wait_dead(dummy), "proxy-mode watcher was not stopped")
+            finally:
+                if dummy.poll() is None:
+                    dummy.kill()
+                    dummy.wait(timeout=10)
+
+    def test_same_mode_watcher_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"]
+            )
+            try:
+                lock = os.path.join(tmp, ".update-watch.lock")
+                with open(lock, "w", encoding="ascii") as fh:
+                    fh.write("%d proxy\n" % dummy.pid)
+                self._call_helper(tmp, lock, "proxy")
+                self.assertIsNone(dummy.poll())
+            finally:
+                if dummy.poll() is None:
+                    dummy.kill()
+                    dummy.wait(timeout=10)
+
+    def test_stale_lock_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            with open(lock, "w", encoding="ascii") as fh:
+                fh.write("999999999 proxy\n")
+            self._call_helper(tmp, lock, "pac")
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell not available")
@@ -380,7 +532,7 @@ class LauncherParserTests(unittest.TestCase):
         self.assertNotIn("Select-Object -First 1", source)
         self.assertIn("function Close-BlitzMainProcessSet", source)
         self.assertIn("foreach ($target in $targets)", source)
-        self.assertIn("Test-BlitzInstancesNeedPacRestart $running $pacWritten", source)
+        self.assertIn("Test-BlitzInstancesNeedPacRestart -Processes $running -PacWritten $pacWritten", source)
         self.assertIn("Test-BlitzInstanceHasLiveProxy $instance", source)
 
     def test_proxy_port_file_wiring(self):
@@ -476,6 +628,31 @@ class UpdateCheckStaticTests(unittest.TestCase):
             source.index("$repairExit = $LASTEXITCODE"),
             source.index("Set-Content -LiteralPath $repairStampFile"),
         )
+
+    def test_main_query_failure_is_unknown_not_none(self):
+        source = _read_launcher()
+        self.assertIn("-ErrorAction Stop", source)
+        self.assertIn("could not query running Blitz processes", source)
+        self.assertIn("$running = $null", source)
+        self.assertIn("$null -ne $running", source)
+
+    def test_update_applied_flag_threaded_to_restart_decision(self):
+        source = _read_launcher()
+        self.assertIn("$updateApplied = $false", source)
+        self.assertIn("$updateApplied = $true", source)
+        self.assertIn(
+            "Test-BlitzInstancesNeedPacRestart -Processes $running -PacWritten $pacWritten -PacUrl $pacUrl -UpdateAppliedThisLaunch $updateApplied",
+            source,
+        )
+
+    def test_watcher_lock_and_identity_probe_wiring(self):
+        source = _read_launcher()
+        self.assertIn(".update-watch.lock", source)
+        self.assertIn("Stop-WatcherWithDifferentMode $watchLockPath 'proxy'", source)
+        self.assertIn("Stop-WatcherWithDifferentMode $watchLockPath 'pac'", source)
+        self.assertIn("proxy-identity.txt", source)
+        self.assertIn("/blitznoads-identity", source)
+        self.assertIn("Test-BlitzInstanceHasLiveProxy $instance $proxyIdentityFile", source)
 
     def test_proxy_mode_env_and_watcher_wiring(self):
         source = _read_launcher()

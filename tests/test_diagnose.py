@@ -395,6 +395,17 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("%USERPROFILE%", out)
         self.assertIn("<url-redacted>", out)
 
+    def test_redact_forward_slash_and_spaced_username(self):
+        text = (
+            "failed at C:/Users/Jane Doe/AppData/Local/Blitz/app.log "
+            "and C:\\Users\\Jane Doe\\other.log done"
+        )
+        out = diagnose.redact_output(text)
+        self.assertNotIn("Jane Doe", out)
+        self.assertNotIn("Jane", out)
+        self.assertEqual(out.count("%USERPROFILE%"), 2)
+        self.assertIn("AppData", out)
+
     def test_main_output_has_no_username_or_url_from_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             build = os.path.join(tmp, "build")

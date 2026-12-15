@@ -49,6 +49,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -87,28 +88,78 @@ def normalize_host(value: str) -> str:
     return host.rstrip(".")
 
 
-def split_host_port(value: str, default_port: int) -> tuple[str, int]:
-    """Split ``host:port`` / ``[v6]:port``; default when no port is present."""
+def _parse_port_text(port_text: str, whole: str) -> int:
+    if not port_text or any(ch not in "0123456789" for ch in port_text):
+        raise ValueError("bad port in authority: %s" % whole)
+    port = int(port_text)
+    if not 0 < port < 65536:
+        raise ValueError("bad port in authority: %s" % whole)
+    return port
+
+
+def parse_authority(value: str, default_port: int) -> tuple[str, int]:
+    """Strictly parse ``host[:port]`` / ``[v6][:port]`` authority.
+
+    This is the single authority parser for CONNECT targets, Host headers and
+    absolute-form URLs. Trailing garbage, a non-digit/negative/empty port,
+    unbracketed IPv6, malformed brackets and path/query/fragment/userinfo
+    characters all raise ValueError; callers turn that into a 400 response.
+    """
     value = value.strip()
+    if not value:
+        raise ValueError("empty authority")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("bad authority: %s" % value)
+    if any(ch in value for ch in "/?#@"):
+        raise ValueError("bad authority: %s" % value)
     if value.startswith("["):
         end = value.find("]")
         if end == -1:
             raise ValueError("bad bracketed host: %s" % value)
         host = value[1:end]
         rest = value[end + 1:]
+        if not host or "[" in host or "]" in host:
+            raise ValueError("bad bracketed host: %s" % value)
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError("bad bracketed IPv6 host: %s" % value)
+        if not rest:
+            return host, default_port
         if rest.startswith(":"):
-            port = int(rest[1:])
-        else:
-            port = default_port
-    elif ":" in value:
+            return host, _parse_port_text(rest[1:], value)
+        raise ValueError("bad authority: %s" % value)
+    if "[" in value or "]" in value:
+        raise ValueError("bad authority: %s" % value)
+    if value.count(":") > 1:
+        raise ValueError("unbracketed IPv6 authority: %s" % value)
+    if ":" in value:
         host, _, port_text = value.rpartition(":")
-        port = int(port_text) if port_text.isdigit() else default_port
+        port = _parse_port_text(port_text, value)
     else:
         host = value
         port = default_port
     if not host or not 0 < port < 65536:
         raise ValueError("bad host/port: %s" % value)
     return host, port
+
+
+def split_host_port(value: str, default_port: int) -> tuple[str, int]:
+    """Backward-compatible alias for :func:`parse_authority`."""
+    return parse_authority(value, default_port)
+
+
+def _idna_host(value: str) -> str | None:
+    """IDNA-encode each label; None (reject) when a label cannot encode."""
+    encoded = []
+    for label in value.split("."):
+        if not label:
+            return None
+        try:
+            encoded.append(label.encode("idna").decode("ascii"))
+        except (UnicodeError, ValueError):
+            return None
+    return ".".join(encoded) if encoded else None
 
 
 def _suffix_match(host: str, entries) -> bool:
@@ -140,6 +191,10 @@ def load_proxy_domains(path: str) -> list[str]:
             domain = raw.lower().rstrip(".")
             if not domain or any(ch.isspace() for ch in domain):
                 continue
+            encoded = _idna_host(domain)
+            if encoded is None:
+                continue
+            domain = encoded
             if domain not in seen:
                 seen.add(domain)
                 domains.append(domain)
@@ -151,7 +206,12 @@ class DomainFilter:
 
     def __init__(self, domains, suffixes=None, allowlist=ALLOWLIST):
         self.suffixes = suffixes or make_pac.load_suffixes()
-        self.domains = frozenset(make_pac._normalize_host(d) for d in domains)
+        encoded_domains = set()
+        for domain in domains:
+            encoded = _idna_host(make_pac._normalize_host(domain))
+            if encoded is not None:
+                encoded_domains.add(encoded)
+        self.domains = frozenset(encoded_domains)
         registrable = set()
         for domain in self.domains:
             try:
@@ -159,7 +219,12 @@ class DomainFilter:
             except ValueError:
                 continue
         self.registrable = frozenset(registrable)
-        self.allowlist = frozenset(d.lower() for d in allowlist)
+        encoded_allowlist = set()
+        for entry in allowlist:
+            encoded = _idna_host(make_pac._normalize_host(entry))
+            if encoded is not None:
+                encoded_allowlist.add(encoded)
+        self.allowlist = frozenset(encoded_allowlist)
 
     @classmethod
     def from_file(cls, path: str) -> "DomainFilter":
@@ -568,7 +633,11 @@ def absolute_host_header(parsed, host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         shown = "[%s]" % host
     default_port = 443 if parsed.scheme == "https" else 80
-    if parsed.port is not None and port != default_port:
+    try:
+        explicit_port = parsed.port
+    except ValueError:
+        explicit_port = port
+    if explicit_port is not None and port != default_port:
         return "%s:%d" % (shown, port)
     return shown
 
@@ -585,10 +654,17 @@ class ChunkedTracker:
         self.state = "size"
         self.remaining = 0
         self.done = False
+        self.total_fed = 0
+        self.end_offset = None
 
     def feed(self, data: bytes) -> bool:
+        self.total_fed += len(data)
         self.buf += data
         self._advance()
+        if self.done and self.end_offset is None:
+            # Bytes still in buf were never parsed: everything before them
+            # (already removed from buf) is the consumed prefix.
+            self.end_offset = self.total_fed - len(self.buf)
         return self.done
 
     def _advance(self) -> None:
@@ -638,13 +714,15 @@ class ChunkedTracker:
 class ProxyServer:
     def __init__(self, domain_filter: DomainFilter, logger: Logger, port: int = 0,
                  timeout: float = 10.0, max_clients: int = MAX_CLIENTS,
-                 resolver=None, allow_private_targets: bool = False):
+                 resolver=None, allow_private_targets: bool = False,
+                 identity_nonce: str | None = None):
         assert LOOPBACK == "127.0.0.1"
         self.domain_filter = domain_filter
         self.logger = logger
         self.timeout = timeout
         self.resolver = resolver
         self.allow_private_targets = allow_private_targets
+        self.identity_nonce = identity_nonce
         self.semaphore = threading.BoundedSemaphore(max_clients)
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -725,6 +803,9 @@ class ProxyServer:
             if not head:
                 return
             method, target, version, headers = parse_request(head)
+            if self.identity_nonce and method == "GET" and target.split("?", 1)[0] == "/blitznoads-identity":
+                self._handle_identity(client, headers)
+                return
             if method == "CONNECT":
                 self._handle_connect(client, target, shutdown, rest)
                 return
@@ -740,6 +821,26 @@ class ProxyServer:
                 except OSError:
                     pass
 
+    def _handle_identity(self, client: socket.socket, headers) -> None:
+        nonce = header_value(headers, "x-blitznoads-nonce")
+        if nonce is None or nonce != self.identity_nonce:
+            self._send_simple(client, b"403 Forbidden", b"403 Forbidden\n")
+            self.logger.log("IDENTITY REJECT")
+            return
+        body = b"ok\n"
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"X-BlitzNoAds-Nonce: " + self.identity_nonce.encode("ascii", "ignore") + b"\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        try:
+            client.sendall(response)
+        except OSError:
+            pass
+        self.logger.log("IDENTITY OK")
+
     def _validated_ips(self, host: str, port: int):
         # Name allowlist is an ad-filter exception only; this IP validation runs
         # for every target, allowlisted names included.
@@ -749,7 +850,12 @@ class ProxyServer:
 
     def _handle_connect(self, client: socket.socket, target: str,
                         shutdown: threading.Event, rest: bytes) -> None:
-        host, port = split_host_port(target, 443)
+        try:
+            host, port = parse_authority(target, 443)
+        except ValueError as exc:
+            self.logger.log("BAD-REQUEST CONNECT %s" % exc)
+            self._send_simple(client, b"400 Bad Request", b"bad authority\n")
+            return
         shown = normalize_host(host)
         if self.domain_filter.is_blocked(host):
             self.logger.log("BLOCK CONNECT %s:%d" % (shown, port))
@@ -782,16 +888,22 @@ class ProxyServer:
     def _handle_http(self, client: socket.socket, method: str, target: str,
                      version: str, headers, rest: bytes,
                      shutdown: threading.Event) -> None:
-        parsed = urllib.parse.urlsplit(target)
+        try:
+            parsed = urllib.parse.urlsplit(target)
+        except ValueError as exc:
+            self.logger.log("BAD-REQUEST %s" % exc)
+            self._send_simple(client, b"400 Bad Request", b"bad target\n")
+            return
         absolute = bool(parsed.scheme and parsed.netloc)
         if absolute:
-            host = parsed.hostname or ""
+            default_port = 443 if parsed.scheme.lower() == "https" else 80
+            authority = parsed.netloc.rsplit("@", 1)[-1]
             try:
-                explicit_port = parsed.port
-            except ValueError:
-                self._send_simple(client, b"400 Bad Request", b"bad target port\n")
+                host, port = parse_authority(authority, default_port)
+            except ValueError as exc:
+                self.logger.log("BAD-REQUEST %s" % exc)
+                self._send_simple(client, b"400 Bad Request", b"bad target\n")
                 return
-            port = explicit_port or (443 if parsed.scheme == "https" else 80)
             path = parsed.path or "/"
             if parsed.query:
                 path += "?" + parsed.query
@@ -806,7 +918,12 @@ class ProxyServer:
             if not host_header:
                 self._send_simple(client, b"400 Bad Request", b"missing Host\n")
                 return
-            host, port = split_host_port(host_header, 80)
+            try:
+                host, port = parse_authority(host_header, 80)
+            except ValueError as exc:
+                self.logger.log("BAD-REQUEST %s" % exc)
+                self._send_simple(client, b"400 Bad Request", b"bad authority\n")
+                return
             path = target
 
         try:
@@ -846,9 +963,16 @@ class ProxyServer:
             upstream.settimeout(self.timeout)
             request_line = "%s %s %s\r\n" % (method, path, version)
             forwarded = [request_line.encode("latin-1")]
+            hop_headers = {"connection", "proxy-connection", "proxy-authorization"}
+            for name, value in headers:
+                if name.lower() == "connection":
+                    for token in value.split(","):
+                        token = token.strip().lower()
+                        if token:
+                            hop_headers.add(token)
             for name, value in headers:
                 lower = name.lower()
-                if lower in ("proxy-connection", "proxy-authorization"):
+                if lower in hop_headers:
                     continue
                 if absolute and lower == "host":
                     continue
@@ -904,11 +1028,22 @@ class ProxyServer:
 
         def forward(data: bytes) -> bool:
             nonlocal total
-            total += len(data)
+            base = tracker.total_fed
+            try:
+                done = tracker.feed(data)
+            except ValueError:
+                upstream.sendall(data)
+                raise
+            piece = data
+            if done:
+                allowed = tracker.end_offset - base if tracker.end_offset is not None else len(data)
+                piece = data[:max(0, allowed)]
+            total += len(piece)
             if total > MAX_BODY_BYTES:
                 raise ValueError("chunked body exceeds %d bytes" % MAX_BODY_BYTES)
-            upstream.sendall(data)
-            return tracker.feed(data)
+            if piece:
+                upstream.sendall(piece)
+            return done
 
         if rest and forward(rest):
             return
@@ -997,12 +1132,14 @@ def relay_response(upstream: socket.socket, client: socket.socket, timeout: floa
 
     Bytes are forwarded untouched, but the relay stops as soon as the framed
     body is complete instead of parking until EOF on a keep-alive connection:
-    HEAD/1xx/204/304 responses end after the header block, a Content-Length
-    body ends after exactly that many bytes, and a chunked body ends at the
-    terminal chunk. Responses with no usable framing (including 101 upgrades)
-    fall back to relaying until EOF or a recv timeout, as before. ``timeout``
-    bounds each recv only; request header/body absolute deadlines live in the
-    forwarding paths and are untouched here.
+    HEAD/204/304 responses end after the header block, non-terminal 1xx
+    responses (100/103/...) are forwarded and the relay continues to the next
+    head (101 is terminal), a Content-Length body ends after exactly that
+    many bytes, and a chunked body ends at the terminal chunk with any
+    overshoot bytes truncated. Responses with no usable framing (including
+    101 upgrades) fall back to relaying until EOF or a recv timeout, as
+    before. ``timeout`` bounds each recv only; request header/body absolute
+    deadlines live in the forwarding paths and are untouched here.
     """
     pending = b""
     header_done = False
@@ -1011,35 +1148,36 @@ def relay_response(upstream: socket.socket, client: socket.socket, timeout: floa
     tracker = None
     while not shutdown.is_set():
         try:
-            chunk = upstream.recv(RELAY_CHUNK)
-        except socket.timeout:
-            return
-        except OSError:
-            return
-        if not chunk:
-            return
-        try:
             if not header_done:
-                pending += chunk
                 index = pending.find(b"\r\n\r\n")
                 if index == -1:
                     if len(pending) > MAX_HEADER_BYTES:
                         return
+                    try:
+                        chunk = upstream.recv(RELAY_CHUNK)
+                    except socket.timeout:
+                        return
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    pending += chunk
                     continue
                 head = pending[:index]
                 rest = pending[index + 4:]
                 pending = b""
-                header_done = True
                 status, headers = _parse_response_head(head)
                 client.sendall(head + b"\r\n\r\n")
-                if (method.upper() == "HEAD" or status in (204, 304)
-                        or (100 <= status < 200 and status != 101)):
+                if 100 <= status < 200 and status != 101:
+                    pending = rest
+                    continue
+                header_done = True
+                if method.upper() == "HEAD" or status in (204, 304):
                     return
                 if body_is_chunked(headers):
                     mode = "chunked"
                     tracker = ChunkedTracker()
                 elif header_value(headers, "content-length") is None:
-                    # No length framing at all: body is close-delimited.
                     mode = "eof"
                 else:
                     try:
@@ -1051,7 +1189,25 @@ def relay_response(upstream: socket.socket, client: socket.socket, timeout: floa
                         return
                 chunk = rest
                 if not chunk:
-                    continue
+                    # Fall through to recv on the next loop iteration.
+                    pending = b""
+                    try:
+                        chunk = upstream.recv(RELAY_CHUNK)
+                    except socket.timeout:
+                        return
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+            else:
+                try:
+                    chunk = upstream.recv(RELAY_CHUNK)
+                except socket.timeout:
+                    return
+                except OSError:
+                    return
+                if not chunk:
+                    return
             if mode == "none":
                 return
             if mode == "length":
@@ -1062,11 +1218,22 @@ def relay_response(upstream: socket.socket, client: socket.socket, timeout: floa
                 if remaining <= 0:
                     return
             elif mode == "chunked":
-                client.sendall(chunk)
+                base = tracker.total_fed
                 try:
-                    if tracker.feed(chunk):
-                        return
+                    done = tracker.feed(chunk)
                 except ValueError:
+                    try:
+                        client.sendall(chunk)
+                    except OSError:
+                        pass
+                    return
+                piece = chunk
+                if done:
+                    allowed = tracker.end_offset - base if tracker.end_offset is not None else len(chunk)
+                    piece = chunk[:max(0, allowed)]
+                if piece:
+                    client.sendall(piece)
+                if done:
                     return
             else:
                 client.sendall(chunk)
@@ -1116,15 +1283,37 @@ def main(argv=None) -> int:
             make_alive_check(args), args.watch_interval, args.startup_grace
         )
 
+    identity_nonce = uuid.uuid4().hex
     try:
         server = ProxyServer(
             domain_filter, logger, port=args.port, timeout=args.timeout,
             allow_private_targets=args.allow_private_targets,
+            identity_nonce=identity_nonce,
         )
     except OSError as exc:
         logger.log("ERROR cannot bind %s:%s: %s" % (LOOPBACK, args.port, exc))
         logger.close()
         return 1
+
+    pidfile_path = None
+    identity_path = None
+    if args.log:
+        state_dir = os.path.dirname(os.path.abspath(args.log))
+        pidfile_path = os.path.join(state_dir, "local-proxy.pid")
+        identity_path = os.path.join(state_dir, "proxy-identity.txt")
+        try:
+            os.makedirs(state_dir, exist_ok=True)
+            with open(pidfile_path, "w", encoding="ascii") as fh:
+                fh.write("%d\n" % os.getpid())
+        except OSError as exc:
+            logger.log("WARNING cannot write pidfile %s: %s" % (pidfile_path, exc))
+            pidfile_path = None
+        try:
+            with open(identity_path, "w", encoding="ascii") as fh:
+                fh.write("%d %s\n" % (server.port, identity_nonce))
+        except OSError as exc:
+            logger.log("WARNING cannot write identity file %s: %s" % (identity_path, exc))
+            identity_path = None
 
     print("PORT %d" % server.port, flush=True)
     logger.log("LISTEN %s:%d domains=%d" % (LOOPBACK, server.port, len(domain_filter.domains)))
@@ -1135,6 +1324,12 @@ def main(argv=None) -> int:
     finally:
         shutdown.set()
         server.close()
+        for stale_path in (pidfile_path, identity_path):
+            if stale_path:
+                try:
+                    os.remove(stale_path)
+                except OSError:
+                    pass
         logger.close()
     return 0
 

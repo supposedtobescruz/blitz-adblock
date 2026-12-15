@@ -77,17 +77,33 @@ function Invoke-BlitzPythonProbeCapture {
     catch {
         return $null
     }
-    if (-not $proc.WaitForExit($TimeoutMs)) {
-        try { $proc.Kill() } catch { $null = $_ }
-        try { [void]$proc.WaitForExit(2000) } catch { $null = $_ }
-        return $null
-    }
+    # Drain both streams asynchronously before waiting: a candidate that
+    # writes more than a pipe buffer of output blocks on write while
+    # WaitForExit blocks on read, deadlocking until the timeout. The
+    # ReadToEndAsync tasks are the BeginOutputReadLine-style drain here: a
+    # scriptblock DataReceived handler takes the PS 5.1 host down (exit 5)
+    # when it fires on a threadpool thread, while the tasks drain both
+    # pipes to EOF in order.
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $stdout = $null
     try {
-        $stdout = $proc.StandardOutput.ReadToEnd()
+        if (-not $proc.WaitForExit($TimeoutMs)) {
+            try { $proc.Kill() } catch { $null = $_ }
+            try { [void]$proc.WaitForExit(2000) } catch { $null = $_ }
+            return $null
+        }
+        # Flush the async readers to EOF after the process exits.
+        try { $proc.WaitForExit() } catch { $null = $_ }
+        $stdout = $stdoutTask.Result
+        $null = $stderrTask.Result
         if ($proc.ExitCode -ne 0) { return $null }
     }
     catch {
         return $null
+    }
+    finally {
+        try { $proc.Dispose() } catch { $null = $_ }
     }
     return @($stdout -split "`r?`n")
 }
@@ -121,13 +137,22 @@ function Get-BlitzPythonProbe {
 
 function Save-BlitzPythonPath([string]$Exe, [string]$CacheDir) {
     if (-not $CacheDir) { return }
+    $cacheFile = Join-Path $CacheDir 'python-path.txt'
+    $tempFile = $cacheFile + '.tmp-' + $PID + '-' + [guid]::NewGuid().ToString('N')
     try {
         New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
-        Set-Content -LiteralPath (Join-Path $CacheDir 'python-path.txt') -Value $Exe -Encoding UTF8
+        Set-Content -LiteralPath $tempFile -Value $Exe -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tempFile -Destination $cacheFile -Force -ErrorAction Stop
     }
     catch {
         # An unwritable cache only costs a re-probe on the next launch.
         $null = $_
+        try {
+            if (Test-Path -LiteralPath $tempFile) {
+                Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch { $null = $_ }
     }
 }
 
@@ -141,7 +166,13 @@ function Get-BlitzPython {
     if ($CacheDir) {
         $cacheFile = Join-Path $CacheDir 'python-path.txt'
         if (Test-Path -LiteralPath $cacheFile) {
-            $cached = ((Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8) -as [string])
+            $cached = $null
+            try {
+                $cached = ((Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 -ErrorAction Stop) -as [string])
+            }
+            catch {
+                $cached = $null
+            }
             # Only the first line is meaningful; trailing lines are ignored.
             if ($cached) { $cached = ($cached -split "`r?`n")[0].Trim() }
             if (Test-BlitzPythonCacheEntry $cached) {

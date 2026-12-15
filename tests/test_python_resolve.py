@@ -220,6 +220,46 @@ class ResolvePythonTests(unittest.TestCase):
         self.assertEqual(_canonical(found), _canonical(real))
         self.assertLess(elapsed, 30)
 
+    def test_verbose_candidate_over_pipe_buffer_completes_fast(self):
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "verbosbin")
+            stub = _write_stub(
+                fake_bin,
+                [
+                    "@echo off",
+                    "for /L %%i in (1,1,300) do echo PADDING-%%i-abcdefghijklmnopqrstuvwxyz0123456789",
+                    "echo (3, 11, 0, 'final', 0)",
+                    "echo %~dp0python.exe",
+                    "exit /b 0",
+                ],
+            )
+            fake_exe = os.path.join(fake_bin, "python.exe")
+            with open(fake_exe, "wb"):
+                pass
+            real_dir = os.path.dirname(sys.executable)
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join([fake_bin, real_dir, env.get("PATH", "")])
+            started = _time.monotonic()
+            found = _resolve(
+                os.path.join(tmp, "cache"), env=env, candidates=["python"],
+                probe_timeout_ms=15000,
+            )
+            elapsed = _time.monotonic() - started
+        self.assertIsNotNone(found)
+        self.assertEqual(_canonical(found), _canonical(fake_exe))
+        self.assertLess(elapsed, 20)
+
+    def test_cache_write_is_atomic_and_read_is_guarded(self):
+        with open(RESOLVER, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("StandardOutput.ReadToEndAsync()", source)
+        self.assertIn("StandardError.ReadToEndAsync()", source)
+        self.assertIn("$cacheFile + '.tmp-'", source)
+        self.assertIn("Move-Item -LiteralPath $tempFile -Destination $cacheFile -Force", source)
+        self.assertIn("Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 -ErrorAction Stop", source)
+
     def test_probe_uses_bounded_process_execution(self):
         with open(RESOLVER, encoding="utf-8") as fh:
             source = fh.read()

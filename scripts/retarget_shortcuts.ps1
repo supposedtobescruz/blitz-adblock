@@ -56,18 +56,26 @@ $failures = 0
 
 foreach ($dir in $ShortcutDirs) {
     if (-not (Test-Path $dir)) { continue }
-    Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-        $path = $_.FullName
+    $enumErrors = $null
+    $shortcutItems = @(Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction Continue -ErrorVariable enumErrors)
+    if ($enumErrors) {
+        foreach ($enumError in @($enumErrors)) {
+            $script:failures++
+            Write-Host "FAILED: enumerating shortcuts in $dir - $($enumError.Exception.Message)"
+        }
+    }
+    foreach ($shortcutItem in $shortcutItems) {
+        $path = $shortcutItem.FullName
         try {
             $shortcut = $shell.CreateShortcut($path)
             $target = [string]$shortcut.TargetPath
-            if (-not (Test-BlitzExecutablePath $target)) { return }
-            if ($target -eq $powershell) { return }
-            if (Test-WiringLauncherArguments ([string]$shortcut.Arguments)) { return }
+            if (-not (Test-BlitzExecutablePath $target)) { continue }
+            if ($target -eq $powershell) { continue }
+            if (Test-WiringLauncherArguments ([string]$shortcut.Arguments)) { continue }
 
             if ($DryRun) {
                 Write-Host "would retarget: $path"
-                return
+                continue
             }
 
             # Records the original first; if this fails the shortcut is left
@@ -101,7 +109,7 @@ if (-not $SkipAutostart) {
     if ($properties) {
         foreach ($property in $properties.PSObject.Properties) {
             try {
-                if ($property.Name -like 'PS*') { continue }
+                if ($property.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider', 'PSIsContainer')) { continue }
                 $value = [string]$property.Value
                 $parts = Get-RunValueBlitzParts $value
                 if (-not $parts.IsBlitz) { continue }

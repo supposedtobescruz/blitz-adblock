@@ -266,6 +266,13 @@ class KillBlitzTests(unittest.TestCase):
         self.assertIn("IMAGENAME eq Blitz.exe", filters)
         self.assertIn("IMAGENAME eq BlitzReal.exe", filters)
 
+    def test_taskkill_and_tasklist_failures_do_not_raise(self):
+        failure = verify.subprocess.TimeoutExpired(cmd="taskkill", timeout=15)
+        with mock.patch.object(verify.subprocess, "run", side_effect=failure), \
+                mock.patch.object(verify.time, "sleep"):
+            verify.kill_blitz()
+        self.assertFalse(verify._image_running("Blitz.exe"))
+
 
 if __name__ == "__main__":
     unittest.main()

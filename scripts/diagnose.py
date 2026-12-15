@@ -86,7 +86,9 @@ def command_line_has_proxy_switch_value(command_line: str, switch: str) -> bool:
 
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>\)\]]+", re.IGNORECASE)
-_USERS_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/ \t\"']+", re.IGNORECASE)
+_USERS_RE = re.compile(
+    r"[A-Za-z]:[\\/]Users[\\/][^\\/\"']+?(?=[\\/\"'\t]|$)", re.IGNORECASE
+)
 
 
 def redact_output(text: str) -> str:
@@ -95,12 +97,23 @@ def redact_output(text: str) -> str:
     A ``C:\\Users\\<name>`` prefix (or the actual home directory) becomes
     ``%USERPROFILE%`` and every http(s) URL is replaced wholesale, so neither
     a username nor a URL host/path/query can leak into a pasted report.
+    Forward-slash drive paths are normalized to backslashes before the home
+    replacement so a ``C:/Users/<name>`` report line cannot leak either, and
+    a username containing spaces is consumed up to the next separator. Only
+    drive-letter path tokens are normalized, so prose slashes survive.
     """
-    home = os.path.expanduser("~")
+    # URLs first: slash normalization below would break the URL pattern.
+    text = _URL_RE.sub("<url-redacted>", text)
+    text = re.sub(
+        r"[A-Za-z]:[^\s\"']*",
+        lambda match: match.group(0).replace("/", "\\"),
+        text,
+    )
+    home = os.path.expanduser("~").replace("/", "\\")
     if home and os.path.basename(home):
         text = re.sub(re.escape(home), "%USERPROFILE%", text, flags=re.IGNORECASE)
     text = _USERS_RE.sub("%USERPROFILE%", text)
-    return _URL_RE.sub("<url-redacted>", text)
+    return text
 
 
 def _short_error(exc: BaseException) -> str:

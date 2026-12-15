@@ -340,6 +340,11 @@ def classify(
         if _suffix_match(host, allowlist):
             continue
         try:
+            if make_pac.is_public_suffix(host, suffixes):
+                continue
+        except ValueError:
+            continue
+        try:
             base = make_pac.registrable_domain(host, suffixes)
         except ValueError:
             continue
@@ -519,6 +524,21 @@ def domain_lines(result: dict) -> list:
     ]
 
 
+def _resolved_path(path) -> str:
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _out_aliases_input(out_path, input_paths) -> bool:
+    """True when --out resolves to the same file as any read input."""
+    if not out_path:
+        return False
+    resolved_out = _resolved_path(out_path)
+    for candidate in input_paths:
+        if candidate and _resolved_path(candidate) == resolved_out:
+            return True
+    return False
+
+
 def _resolve_upstream(args) -> tuple:
     upstream = set()
     loaded = False
@@ -549,6 +569,18 @@ def main(argv=None) -> int:
         help="print paste-ready domains.txt lines (never edits the file)",
     )
     args = ap.parse_args(argv)
+
+    input_paths = [args.domains, args.cookies, args.netlog, args.allowlist]
+    if args.cookies is None:
+        input_paths.append(default_cookies_path())
+    if args.netlog is None and os.path.exists(DEFAULT_NETLOG):
+        input_paths.append(DEFAULT_NETLOG)
+    if _out_aliases_input(args.out, input_paths):
+        print(
+            "ERROR: --out resolves to an input file and would overwrite it: %s" % args.out,
+            file=sys.stderr,
+        )
+        return 2
 
     # A crashed run may have left its cookie snapshot behind; drop stale ones.
     sweep_stale_temp_dirs()

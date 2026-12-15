@@ -252,23 +252,113 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(argv, ["--updated"])
         self.assertIn("PAC URL invalid", self._log_text())
 
-    def test_proxy_mode_injects_recorded_loopback_port(self):
+    def _identity_listener(self):
+        """Loopback listener answering the proxy identity probe (echo nonce)."""
         import socket
+        import threading
+
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        listener.listen(4)
+        listener.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(3)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    import re as _re
+                    match = _re.search(br"X-BlitzNoAds-Nonce:\s*([^\r\n]+)", data, _re.I)
+                    echoed = match.group(1).decode("ascii") if match else "none"
+                    conn.sendall(
+                        ("HTTP/1.1 200 OK\r\nX-BlitzNoAds-Nonce: %s\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n" % echoed
+                         ).encode("ascii")
+                    )
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return listener, stop, thread
+
+    def test_proxy_mode_injects_recorded_loopback_port(self):
+        listener, stop, thread = self._identity_listener()
         port = listener.getsockname()[1]
         try:
             port_file = os.path.join(self.install_dir, "proxy-port.txt")
             with open(port_file, "w", encoding="ascii") as fh:
                 fh.write("%d\n" % port)
+            identity_file = os.path.join(self.install_dir, "proxy-identity.txt")
+            with open(identity_file, "w", encoding="ascii") as fh:
+                fh.write("%d testnonce42\n" % port)
+            self._write_config(proxy_port_file=port_file)
+            _, argv = self._run(["--updated"])
+        finally:
+            stop.set()
+            listener.close()
+            thread.join(timeout=3)
+        self.assertEqual(
+            argv,
+            ["--updated", "--proxy-server=127.0.0.1:%d" % port, "--disable-quic"],
+        )
+
+    def test_plain_listener_without_identity_falls_back_to_pac(self):
+        import socket
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        port = listener.getsockname()[1]
+        try:
+            port_file = os.path.join(self.install_dir, "proxy-port.txt")
+            with open(port_file, "w", encoding="ascii") as fh:
+                fh.write("%d\n" % port)
+            identity_file = os.path.join(self.install_dir, "proxy-identity.txt")
+            with open(identity_file, "w", encoding="ascii") as fh:
+                fh.write("%d testnonce42\n" % port)
             self._write_config(proxy_port_file=port_file)
             _, argv = self._run(["--updated"])
         finally:
             listener.close()
         self.assertEqual(
             argv,
-            ["--updated", "--proxy-server=127.0.0.1:%d" % port, "--disable-quic"],
+            ["--updated", "--proxy-pac-url=" + PAC_URL, "--disable-quic"],
+        )
+
+    def test_proxy_identity_port_mismatch_falls_back_to_pac(self):
+        listener, stop, thread = self._identity_listener()
+        port = listener.getsockname()[1]
+        wrong_port = port + 1 if port < 65535 else port - 1
+        try:
+            port_file = os.path.join(self.install_dir, "proxy-port.txt")
+            with open(port_file, "w", encoding="ascii") as fh:
+                fh.write("%d\n" % port)
+            identity_file = os.path.join(self.install_dir, "proxy-identity.txt")
+            with open(identity_file, "w", encoding="ascii") as fh:
+                fh.write("%d testnonce42\n" % wrong_port)
+            self._write_config(proxy_port_file=port_file)
+            _, argv = self._run(["--updated"])
+        finally:
+            stop.set()
+            listener.close()
+            thread.join(timeout=3)
+        self.assertEqual(
+            argv,
+            ["--updated", "--proxy-pac-url=" + PAC_URL, "--disable-quic"],
         )
 
     def test_missing_proxy_port_file_falls_back_to_pac(self):
@@ -387,6 +477,48 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("--autostart", argv)
         self.assertEqual(_sha256(self.real), hash_v2)
         self.assertGreaterEqual(self._log_text().count("refreshed hardlink"), 2)
+
+    def test_relocated_blitz_uses_argv0_sibling_real_exe(self):
+        relocated_root = tempfile.TemporaryDirectory()
+        self.addCleanup(relocated_root.cleanup)
+        relocated_dir = os.path.join(relocated_root.name, "relocated")
+        os.makedirs(relocated_dir)
+        relocated_target = os.path.join(relocated_dir, "FakeBlitz.exe")
+        shutil.copy2(self.recorder, relocated_target)
+        # The configured install dir no longer holds the app.
+        os.remove(self.target)
+
+        record = os.path.join(self.install_dir, "record-relocated.txt")
+        env = dict(os.environ)
+        env["BLITZ_NOADS_WRAPPER_CONFIG"] = self.config
+        env["FAKE_RECORD"] = record
+        env.pop("BLITZADBLOCK_DISABLE", None)
+        proc = subprocess.run(
+            [self.wrapper, relocated_target, "--updated"],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = _wait_for_record(record)
+        self.assertEqual(lines[0], "FakeReal.exe")
+        self.assertEqual(
+            lines[1:],
+            ["--updated", "--proxy-pac-url=" + PAC_URL, "--disable-quic"],
+        )
+        self.assertTrue(os.path.isfile(os.path.join(relocated_dir, "FakeReal.exe")))
+        self.assertFalse(os.path.exists(self.real))
+
+    def test_wer_hardlink_refreshed_and_no_temp_left(self):
+        source = os.path.join(self.install_dir, "FakeBlitz_wer.dll")
+        with open(source, "wb") as fh:
+            fh.write(b"new-wer-bytes")
+        destination = os.path.join(self.install_dir, "fakereal_wer.dll")
+        with open(destination, "wb") as fh:
+            fh.write(b"old")
+        self._run(["--updated"])
+        with open(destination, "rb") as fh:
+            self.assertEqual(fh.read(), b"new-wer-bytes")
+        import glob as _glob
+        self.assertEqual(_glob.glob(destination + ".tmp-*"), [])
 
     def test_deleted_hardlink_is_recreated(self):
         self._run(["--updated"])

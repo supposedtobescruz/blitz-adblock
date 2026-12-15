@@ -151,7 +151,6 @@ namespace BlitzNoAds
         private static int Run(WrapperConfig config, string[] args)
         {
             string targetPath = Path.Combine(config.InstallDir, config.TargetExeName);
-            string realPath = Path.Combine(config.InstallDir, config.RealExeName);
 
             List<string> originalArgs = new List<string>();
             string argv0 = null;
@@ -171,6 +170,7 @@ namespace BlitzNoAds
                 }
             }
 
+            string effectiveInstallDir = config.InstallDir;
             string sourcePath = targetPath;
             if (!string.IsNullOrEmpty(argv0))
             {
@@ -180,6 +180,19 @@ namespace BlitzNoAds
                     {
                         sourcePath = argv0;
                     }
+                    else if (File.Exists(argv0) &&
+                        EndsWithExeName(argv0, config.TargetExeName) &&
+                        !File.Exists(targetPath))
+                    {
+                        // Relocated Blitz: the configured install dir no
+                        // longer holds the app, but this launch came from a
+                        // Blitz.exe (argv0, named like the target) somewhere
+                        // else. Run from that tree instead of failing on the
+                        // missing configured path.
+                        effectiveInstallDir = Path.GetDirectoryName(argv0);
+                        sourcePath = argv0;
+                        Log("relocated Blitz detected; using " + effectiveInstallDir);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -187,8 +200,9 @@ namespace BlitzNoAds
                 }
             }
 
+            string realPath = Path.Combine(effectiveInstallDir, config.RealExeName);
             RefreshHardlink(sourcePath, realPath);
-            RefreshWerHardlinks(config.InstallDir, config.TargetExeName, config.RealExeName);
+            RefreshWerHardlinks(effectiveInstallDir, config.TargetExeName, config.RealExeName);
 
             if (string.Equals(
                     Environment.GetEnvironmentVariable(DisableEnv),
@@ -227,9 +241,12 @@ namespace BlitzNoAds
         private static string BuildInjection(WrapperConfig config)
         {
             // Proxy mode is active only while the launcher's proxy-port.txt
-            // names a live port: launch_noads.ps1 writes it after the proxy
-            // listens and deletes it for PAC launches. A missing or stale file
-            // falls back to the PAC instead of leaving Blitz unfiltered.
+            // names a port that answers the identity probe: local_proxy.py
+            // writes proxy-identity.txt ("<port> <nonce>") next to the port
+            // file at startup, and only our proxy echoes that nonce. A
+            // missing/stale identity file, a port mismatch or a plain
+            // listener on the port falls back to the PAC instead of leaving
+            // Blitz pointed at an unverified loopback service.
             if (!string.IsNullOrEmpty(config.ProxyPortFile))
             {
                 string portText = ReadFirstLine(config.ProxyPortFile);
@@ -243,12 +260,14 @@ namespace BlitzNoAds
                     port > 0 &&
                     port <= 65535)
                 {
-                    if (IsLoopbackPortAlive(port))
+                    string nonce = ReadProxyIdentityNonce(config.ProxyPortFile, port);
+                    if (nonce != null && ProbeProxyIdentity(port, nonce))
                     {
                         return "--proxy-server=127.0.0.1:" +
                             port.ToString(CultureInfo.InvariantCulture);
                     }
-                    Log("proxy port file names dead port " + port + "; using the PAC: " +
+                    Log("proxy port " + port +
+                        " did not answer the identity probe; using the PAC: " +
                         config.ProxyPortFile);
                 }
 
@@ -273,15 +292,79 @@ namespace BlitzNoAds
             return "--proxy-pac-url=" + pac;
         }
 
-        private static bool IsLoopbackPortAlive(int port)
+        private static string ReadProxyIdentityNonce(string proxyPortFile, int expectedPort)
+        {
+            // proxy-identity.txt sits next to proxy-port.txt and holds
+            // "<port> <nonce>". The recorded port must match the port file.
+            try
+            {
+                string dir = Path.GetDirectoryName(proxyPortFile);
+                if (string.IsNullOrEmpty(dir)) { return null; }
+                string identityPath = Path.Combine(dir, "proxy-identity.txt");
+                string text = ReadFirstLine(identityPath);
+                if (text == null) { return null; }
+                string[] parts = text.Trim().Split(
+                    new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) { return null; }
+                int identityPort;
+                if (!int.TryParse(
+                        parts[0].Trim(),
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out identityPort) ||
+                    identityPort != expectedPort)
+                {
+                    return null;
+                }
+                string nonce = parts[1].Trim();
+                return nonce.Length > 0 ? nonce : null;
+            }
+            catch (Exception ex)
+            {
+                Log("proxy identity read failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static bool ProbeProxyIdentity(int port, string nonce)
         {
             TcpClient client = new TcpClient();
             try
             {
                 IAsyncResult result = client.BeginConnect("127.0.0.1", port, null, null);
-                if (!result.AsyncWaitHandle.WaitOne(300)) { return false; }
+                if (!result.AsyncWaitHandle.WaitOne(2000)) { return false; }
                 client.EndConnect(result);
-                return client.Connected;
+                if (!client.Connected) { return false; }
+                NetworkStream stream = client.GetStream();
+                stream.ReadTimeout = 2000;
+                stream.WriteTimeout = 2000;
+                string request =
+                    "GET /blitznoads-identity HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "X-BlitzNoAds-Nonce: " + nonce + "\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] requestBytes = Encoding.ASCII.GetBytes(request);
+                stream.Write(requestBytes, 0, requestBytes.Length);
+                StringBuilder data = new StringBuilder();
+                byte[] buffer = new byte[4096];
+                while (data.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0 &&
+                    data.Length < 8192)
+                {
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) { break; }
+                    data.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                }
+                string text = data.ToString();
+                if (!Regex.IsMatch(text, "^HTTP/\\S+\\s+200\\b", RegexOptions.Multiline))
+                {
+                    return false;
+                }
+                Match nonceMatch = Regex.Match(
+                    text, "^X-BlitzNoAds-Nonce:\\s*([^\\r\\n]+)",
+                    RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                if (!nonceMatch.Success) { return false; }
+                return string.Equals(
+                    nonceMatch.Groups[1].Value.Trim(), nonce, StringComparison.Ordinal);
             }
             catch
             {
@@ -596,14 +679,33 @@ namespace BlitzNoAds
                         continue;
                     }
 
-                    if (File.Exists(destination))
+                    // Same temp-link + replace pattern as the exe hardlink:
+                    // deleting the destination first would leave a window
+                    // with no WER link (and fail outright while it is in
+                    // use); the replace swaps it atomically.
+                    string tmpLink = destination + ".tmp-" +
+                        Guid.NewGuid().ToString("N").Substring(0, 8);
+                    try
                     {
-                        File.Delete(destination);
+                        if (!CreateHardLinkW(tmpLink, source, IntPtr.Zero))
+                        {
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        }
+                        if (File.Exists(destination))
+                        {
+                            File.Replace(tmpLink, destination, null);
+                        }
+                        else
+                        {
+                            File.Move(tmpLink, destination);
+                        }
                     }
-
-                    if (!CreateHardLinkW(destination, source, IntPtr.Zero))
+                    finally
                     {
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                        if (File.Exists(tmpLink))
+                        {
+                            try { File.Delete(tmpLink); } catch { }
+                        }
                     }
 
                     Log("refreshed WER hardlink: " + destination);

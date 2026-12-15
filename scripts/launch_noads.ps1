@@ -87,6 +87,8 @@ function Show-WarningDialog([string]$Message) {
 $buildDir = Join-Path $Base '..\build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $log = Join-Path $buildDir 'sync.log'
+$watchLockPath = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $buildDir '..\..'))) '.update-watch.lock'
+$updateApplied = $false
 
 . (Join-Path $Base 'log_rotate.ps1')
 
@@ -129,6 +131,101 @@ function Test-LoopbackPort([int]$Port) {
     finally {
         try { $client.Close() } catch { $null = $_ }
     }
+}
+
+function Get-ProxyIdentityInfo([string]$Path) {
+    # proxy-identity.txt holds "<port> <nonce>", one line, written by
+    # local_proxy.py on startup. Missing/malformed means not live.
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    try {
+        $text = ((Get-Content -LiteralPath $Path -Raw -ErrorAction Stop) -as [string]).Trim()
+    }
+    catch {
+        return $null
+    }
+    if (-not $text) { return $null }
+    $parts = @($text -split '\s+' | Where-Object { $_ })
+    if ($parts.Count -lt 2) { return $null }
+    $port = 0
+    if (-not [int]::TryParse($parts[0], [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
+        return $null
+    }
+    return [pscustomobject]@{ Port = $port; Nonce = $parts[1] }
+}
+
+function Test-ProxyIdentity([int]$Port, [string]$Nonce) {
+    # Identity probe: only our proxy answers /blitznoads-identity by echoing
+    # the nonce from proxy-identity.txt. A plain listener on the port (or a
+    # stale proxy from an earlier nonce) is rejected. Bounded 2s connect and
+    # a bounded header read.
+    if ($Port -le 0 -or [string]::IsNullOrWhiteSpace($Nonce)) { return $false }
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync([System.Net.IPAddress]::Loopback, $Port)
+        if (-not $task.Wait(2000)) { return $false }
+        if (-not $client.Connected) { return $false }
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = 2000
+        $stream.WriteTimeout = 2000
+        $request = "GET /blitznoads-identity HTTP/1.1`r`n" +
+            "Host: 127.0.0.1`r`n" +
+            "X-BlitzNoAds-Nonce: $Nonce`r`n" +
+            "Connection: close`r`n`r`n"
+        $requestBytes = [System.Text.Encoding]::ASCII.GetBytes($request)
+        $stream.Write($requestBytes, 0, $requestBytes.Length)
+        $buffer = New-Object byte[] 4096
+        $data = New-Object System.Text.StringBuilder
+        while ($data.ToString().IndexOf("`r`n`r`n") -lt 0 -and $data.Length -lt 8192) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            [void]$data.Append([System.Text.Encoding]::ASCII.GetString($buffer, 0, $read))
+        }
+        $text = $data.ToString()
+        if ($text -notmatch '(?m)^HTTP/\S+\s+200\b') { return $false }
+        $nonceMatch = [regex]::Match($text, '(?im)^X-BlitzNoAds-Nonce:\s*([^\r\n]+)')
+        if (-not $nonceMatch.Success) { return $false }
+        return ($nonceMatch.Groups[1].Value.Trim() -ceq $Nonce)
+    }
+    catch {
+        return $false
+    }
+    finally {
+        try { $client.Close() } catch { $null = $_ }
+    }
+}
+
+function Stop-WatcherWithDifferentMode([string]$LockPath, [string]$DesiredMode) {
+    # Mode takeover (launcher side): when the watcher lock names a live pid
+    # whose mode differs from the mode this launch wants to spawn, stop the
+    # old watcher best-effort so the new spawn can take the lock. A dead pid
+    # or an unreadable lock needs no action.
+    if ([string]::IsNullOrWhiteSpace($LockPath) -or -not (Test-Path -LiteralPath $LockPath)) {
+        return
+    }
+    $pidValue = 0
+    $mode = ''
+    try {
+        $lines = @((Get-Content -LiteralPath $LockPath -ErrorAction Stop) |
+            Where-Object { $_ -and $_.Trim() })
+        if ($lines.Count -eq 0) { return }
+        $parts = @(([string]$lines[0]).Trim() -split '\s+' | Where-Object { $_ })
+        if ($parts.Count -eq 0) { return }
+        if (-not [int]::TryParse($parts[0], [ref]$pidValue)) { return }
+        if ($parts.Count -ge 2) { $mode = $parts[1].ToLowerInvariant() }
+    }
+    catch {
+        return
+    }
+    if ($mode -eq $DesiredMode.ToLowerInvariant()) { return }
+    try {
+        $null = Get-Process -Id $pidValue -ErrorAction Stop
+    }
+    catch {
+        return
+    }
+    try { Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue } catch { $null = $_ }
 }
 
 function ConvertTo-QuotedArgument([string]$Value) {
@@ -207,29 +304,62 @@ function Get-BlitzMainProcessSet {
     # the app. Direct launches without the wrapper still use Blitz.exe. With
     # IFEO a Blitz.exe main and a BlitzReal.exe main can coexist, so ALL main
     # processes are returned (oldest first); callers must not assume one
-    # instance. An empty result is an empty array.
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction SilentlyContinue |
+    # instance. An empty result is an empty array. A CIM failure throws:
+    # unknown must stay distinguishable from "no Blitz running" so callers
+    # never declare an instance already-running on a failed query.
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name='Blitz.exe' OR Name='BlitzReal.exe'" -ErrorAction Stop |
         Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=' } |
         Sort-Object CreationDate)
     return $processes
 }
 
-function Test-BlitzInstancesNeedPacRestart($Processes, $PacWritten) {
-    # True when any main instance lacks the PAC switch or was started before
-    # the current PAC file was written. No instances means nothing to restart.
+function Get-ProxyPacUrlFromCommandLine([string]$CommandLine) {
+    # The --proxy-pac-url value (quoted or bare token), or $null when the
+    # switch is absent or carries no non-empty value.
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    $match = [regex]::Match(
+        $CommandLine, '--proxy-pac-url=(?:"([^"]+)"|([^\s"]+))',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $match.Success) { return $null }
+    if ($match.Groups[1].Success) { return $match.Groups[1].Value }
+    return $match.Groups[2].Value
+}
+
+function Test-BlitzInstancesNeedPacRestart {
+    param(
+        [Parameter(Position = 0)]$Processes,
+        [Parameter(Position = 1)]$PacWritten,
+        [Parameter(Position = 2)][string]$PacUrl = '',
+        [Parameter(Position = 3)][bool]$UpdateAppliedThisLaunch = $false
+    )
+    # True when any main instance lacks the PAC switch, carries a PAC URL
+    # different from the current one, or was started before the current PAC
+    # file was written. When an update was applied this launch, instances
+    # that already carry the current PAC are kept running (the mtime check is
+    # skipped for them); PAC-less or wrong-URL instances still restart. No
+    # instances means nothing to restart.
     foreach ($instance in @($Processes)) {
         if ($null -eq $instance) { continue }
-        if (-not (Test-CommandLineHasProxySwitch $instance.CommandLine 'proxy-pac-url')) {
+        $instancePacUrl = Get-ProxyPacUrlFromCommandLine ([string]$instance.CommandLine)
+        if ([string]::IsNullOrEmpty($instancePacUrl)) {
             return $true
         }
-        if ($instance.CreationDate -lt $PacWritten) { return $true }
+        if (-not [string]::IsNullOrEmpty($PacUrl) -and ($instancePacUrl -cne $PacUrl)) {
+            return $true
+        }
+        if (-not $UpdateAppliedThisLaunch -and $instance.CreationDate -lt $PacWritten) {
+            return $true
+        }
     }
     return $false
 }
 
-function Test-BlitzInstanceHasLiveProxy($Process) {
+function Test-BlitzInstanceHasLiveProxy($Process, [string]$IdentityFile = '') {
     # True only when this instance carries --proxy-server=127.0.0.1:<port>
-    # with a value and that loopback port still accepts connections.
+    # with a value and that port is our live proxy. With an identity file the
+    # recorded nonce must round-trip through /blitznoads-identity (a plain
+    # listener or a stale proxy is rejected); without one (legacy extracted
+    # callers) the loopback-port check is the fallback.
     if ($null -eq $Process) { return $false }
     if (-not (Test-CommandLineHasProxySwitch $Process.CommandLine 'proxy-server')) {
         return $false
@@ -238,7 +368,13 @@ function Test-BlitzInstanceHasLiveProxy($Process) {
         $Process.CommandLine, '--proxy-server=127\.0\.0\.1:(\d+)',
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if (-not $proxyMatch.Success) { return $false }
-    return (Test-LoopbackPort ([int]$proxyMatch.Groups[1].Value))
+    $port = [int]$proxyMatch.Groups[1].Value
+    if (-not [string]::IsNullOrWhiteSpace($IdentityFile)) {
+        $identity = Get-ProxyIdentityInfo $IdentityFile
+        if ($null -eq $identity -or $identity.Port -ne $port) { return $false }
+        return (Test-ProxyIdentity $port $identity.Nonce)
+    }
+    return (Test-LoopbackPort $port)
 }
 
 function Close-BlitzMainProcessSet($Processes) {
@@ -251,7 +387,15 @@ function Close-BlitzMainProcessSet($Processes) {
         & taskkill /F /T /PID $target.ProcessId 2>$null | Out-Null
     }
     for ($i = 0; $i -lt 30; $i++) {
-        if (@(Get-BlitzMainProcessSet).Count -eq 0) { break }
+        try {
+            $currentCount = @(Get-BlitzMainProcessSet).Count
+        }
+        catch {
+            # Unknown is not success: log it and continue with the launch.
+            Write-LauncherLog "WARNING: could not verify Blitz termination: $($_.Exception.Message)"
+            return
+        }
+        if ($currentCount -eq 0) { break }
         Start-Sleep -Milliseconds 500
     }
     try {
@@ -367,6 +511,7 @@ if ($pythonPath -and -not $SkipUpdateCheck -and $dialogEnabled) {
                         $proc = Start-Process $dest -Verb RunAs -ArgumentList '--silent' -Wait -PassThru
                         Write-LauncherLog "update installer exit code: $($proc.ExitCode)"
                         if ($proc.ExitCode -eq 0) {
+                            $updateApplied = $true
                             $installedVersion = ''
                             $versionFile = Join-Path $appRoot 'version.txt'
                             if (Test-Path -LiteralPath $versionFile) {
@@ -451,13 +596,25 @@ if (-not $UseLocalProxy) {
     }
     $pacWritten = (Get-Item $pacUrlFile).LastWriteTime
 
+    if ($updateApplied) {
+        Write-LauncherLog 'update applied this launch; PAC instances carrying the current PAC are kept running (stale-mtime restart skipped for them)'
+    }
+
     # --- make sure every running instance actually uses the PAC -----------
     # With IFEO several mains can coexist; a single PAC-less or stale
-    # instance means the restart path applies to all of them.
-    $running = @(Get-BlitzMainProcessSet)
-    if ($running.Count -gt 0) {
+    # instance means the restart path applies to all of them. A failed query
+    # is unknown, not "none": warn, skip the reuse exit, and launch normally.
+    $running = $null
+    try {
+        $running = @(Get-BlitzMainProcessSet)
+    }
+    catch {
+        Write-LauncherLog "WARNING: could not query running Blitz processes: $($_.Exception.Message); continuing with launch"
+        $running = $null
+    }
+    if ($null -ne $running -and $running.Count -gt 0) {
         $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
-        if (-not (Test-BlitzInstancesNeedPacRestart $running $pacWritten)) {
+        if (-not (Test-BlitzInstancesNeedPacRestart -Processes $running -PacWritten $pacWritten -PacUrl $pacUrl -UpdateAppliedThisLaunch $updateApplied)) {
             Write-LauncherLog "Blitz already running with PAC (pid $runningPids)"
             if (Test-Path -LiteralPath (Join-Path $buildDir '.cache-clear')) {
                 Write-LauncherLog 'WARNING: cache clear pending (.cache-clear marker present); restart Blitz through the launcher to apply it'
@@ -478,14 +635,23 @@ if (-not $UseLocalProxy) {
 }
 else {
     # A running proxy-mode Blitz is reused only when its recorded loopback
-    # port still accepts connections. Otherwise the old proxy is gone and
-    # Blitz is already fail-closed, so restart both.
-    $running = @(Get-BlitzMainProcessSet)
-    if ($running.Count -gt 0) {
+    # port still answers the identity probe. Otherwise the old proxy is gone
+    # and Blitz is already fail-closed, so restart both. A failed process
+    # query is unknown, not "none": warn and launch normally.
+    $running = $null
+    try {
+        $running = @(Get-BlitzMainProcessSet)
+    }
+    catch {
+        Write-LauncherLog "WARNING: could not query running Blitz processes: $($_.Exception.Message); continuing with launch"
+        $running = $null
+    }
+    if ($null -ne $running -and $running.Count -gt 0) {
         $runningPids = ($running | ForEach-Object { $_.ProcessId }) -join ', '
+        $proxyIdentityFile = Join-Path $buildDir 'proxy-identity.txt'
         $allLiveProxy = $true
         foreach ($instance in $running) {
-            if (-not (Test-BlitzInstanceHasLiveProxy $instance)) {
+            if (-not (Test-BlitzInstanceHasLiveProxy $instance $proxyIdentityFile)) {
                 $allLiveProxy = $false
                 break
             }
@@ -668,6 +834,7 @@ if ($UseLocalProxy) {
     # so the fresh proxy is started by this script before Blitz relaunches
     # instead of the watcher applying a PAC directly.
     if (-not $NoWatch) {
+        Stop-WatcherWithDifferentMode $watchLockPath 'proxy'
         $watch = Join-Path $Base 'watch_update.py'
         if ((Test-Path $watch) -and $pythonPath) {
             $proxyAppLog = Join-Path $env:APPDATA 'Blitz\app.log'
@@ -708,6 +875,7 @@ Write-LauncherLog 'launched Blitz with PAC'
 
 # --- watch this launch for an update -------------------------------------
 if (-not $NoWatch) {
+    Stop-WatcherWithDifferentMode $watchLockPath 'pac'
     $watch = Join-Path $Base 'watch_update.py'
     if ((Test-Path $watch) -and $pythonPath) {
         # Pass one pre-quoted argument string: Start-Process joins an array with

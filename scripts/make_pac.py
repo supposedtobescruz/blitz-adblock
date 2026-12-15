@@ -38,6 +38,17 @@ PSL_PATH = os.path.join(HERE, "..", "data", "public_suffix_list.dat")
 _SUFFIXES = None  # cached (exact, wildcard, exception) rule sets
 
 
+def _idna_encode_host(host: str) -> str:
+    """IDNA-encode each label; on error keep the original label lowercased."""
+    encoded = []
+    for label in host.split("."):
+        try:
+            encoded.append(label.encode("idna").decode("ascii"))
+        except (UnicodeError, ValueError):
+            encoded.append(label.lower())
+    return ".".join(encoded)
+
+
 def load_suffixes(path: str | None = None):
     """Parse PSL rules into (exact, wildcard, exception) frozensets.
 
@@ -57,11 +68,11 @@ def load_suffixes(path: str | None = None):
                 continue
             rule = line.split()[0].lower()
             if rule.startswith("!"):
-                exception.add(rule[1:])
+                exception.add(_idna_encode_host(rule[1:]))
             elif rule.startswith("*."):
-                wildcard.add(rule[2:])
+                wildcard.add(_idna_encode_host(rule[2:]))
             else:
-                exact.add(rule)
+                exact.add(_idna_encode_host(rule))
 
     result = (frozenset(exact), frozenset(wildcard), frozenset(exception))
     if path is None:

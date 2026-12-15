@@ -85,18 +85,29 @@ function Get-HostsFileData {
     }
 
     $lines = New-Object System.Collections.Generic.List[string]
-    if ($text.Length -gt 0) {
-        $parts = [regex]::Split($text, "\r\n|\n|\r")
-        if ($parts.Count -ge 2 -and $parts[$parts.Count - 1] -eq '') {
-            $parts = $parts[0..($parts.Count - 2)]
+    $rawLines = New-Object System.Collections.Generic.List[string]
+    $pos = 0
+    while ($pos -lt $text.Length) {
+        $nextBreak = $text.IndexOfAny([char[]]@([char]13, [char]10), $pos)
+        if ($nextBreak -lt 0) {
+            $rawLines.Add($text.Substring($pos))
+            $pos = $text.Length
+            break
         }
-        foreach ($part in $parts) {
-            $lines.Add($part)
+        $end = $nextBreak + 1
+        if ($text[$nextBreak] -eq [char]13 -and $end -lt $text.Length -and $text[$end] -eq [char]10) {
+            $end++
         }
+        $rawLines.Add($text.Substring($pos, $end - $pos))
+        $pos = $end
+    }
+    foreach ($rawLine in $rawLines) {
+        $lines.Add(($rawLine -replace '(\r\n|\r|\n)$', ''))
     }
 
     return [pscustomobject]@{
         Lines    = $lines
+        RawLines = $rawLines
         Encoding = $encoding
         NewLine  = $newLine
     }
@@ -106,14 +117,13 @@ function Set-HostsFileContent {
     param(
         [string]$Path,
         $Lines,
-        $Encoding,
-        [string]$NewLine
+        $Encoding
     )
 
-    $text = [string]::Join($NewLine, [string[]]$Lines)
-    if ($Lines.Count -gt 0) {
-        $text += $NewLine
-    }
+    # Entries carry their own terminators verbatim (or none at EOF), so the
+    # write is a plain concatenation: mixed endings and a missing final
+    # newline survive untouched.
+    $text = [string]::Concat([string[]]$Lines)
     # Atomic write: stage beside the target, then replace/move over it in one
     # filesystem operation so an interrupted write never truncates hosts.
     $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -211,7 +221,8 @@ try {
     # Anchor markers to the start of a line; substring matches inside user comments are data.
     $kept = New-Object System.Collections.Generic.List[string]
     $inBlock = $false
-    foreach ($line in $hosts.Lines) {
+    foreach ($rawLine in $hosts.RawLines) {
+        $line = $rawLine -replace '(\r\n|\r|\n)$', ''
         if (-not $inBlock -and $line -match $beginPattern) {
             $inBlock = $true
             continue
@@ -222,25 +233,31 @@ try {
             }
             continue
         }
-        $kept.Add($line)
+        $kept.Add($rawLine)
     }
     if ($inBlock) {
         throw "Managed block marker '$begin' has no matching '$end'; aborted without changing $HostsPath."
     }
 
     $validDomains = New-Object System.Collections.Generic.List[string]
+    $seenDomains = New-Object System.Collections.Generic.HashSet[string]
     $skipped = 0
     foreach ($raw in (Get-Content -LiteralPath $DomainsFile)) {
-        $domain = $raw.Trim()
+        $domain = $raw.Trim().ToLowerInvariant()
         if ($domain -eq '' -or $domain.StartsWith('#')) {
             continue
+        }
+        if ($domain.EndsWith('.')) {
+            $domain = $domain.Substring(0, $domain.Length - 1)
         }
         if (-not (Test-DomainEntry -Name $domain)) {
             $skipped++
             Write-Warning "Skipping invalid domain entry: $domain"
             continue
         }
-        $validDomains.Add($domain)
+        if ($seenDomains.Add($domain)) {
+            $validDomains.Add($domain)
+        }
     }
 
     if ($validDomains.Count -eq 0) {
@@ -255,20 +272,23 @@ try {
     foreach ($line in $kept) {
         $out.Add($line)
     }
-    $out.Add("$begin - Blitz ad/tracker block - $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+    if ($out.Count -gt 0 -and $out[$out.Count - 1] -notmatch '(\r|\n)$') {
+        $out[$out.Count - 1] = $out[$out.Count - 1] + $hosts.NewLine
+    }
+    $out.Add("$begin - Blitz ad/tracker block - $(Get-Date -Format 'yyyy-MM-dd HH:mm')" + $hosts.NewLine)
     foreach ($domain in $validDomains) {
-        $out.Add('0.0.0.0 ' + $domain)
+        $out.Add('0.0.0.0 ' + $domain + $hosts.NewLine)
         # Legacy behaviour added a www. variant for every entry. Keep that for real
         # multi-label names only, and never double it for entries that already start
         # with www.
         $labels = $domain.Split('.')
         if ($labels.Count -ge 2 -and $labels[0] -ne 'www') {
-            $out.Add('0.0.0.0 www.' + $domain)
+            $out.Add('0.0.0.0 www.' + $domain + $hosts.NewLine)
         }
     }
-    $out.Add($end)
+    $out.Add($end + $hosts.NewLine)
 
-    Set-HostsFileContent -Path $HostsPath -Lines $out -Encoding $hosts.Encoding -NewLine $hosts.NewLine
+    Set-HostsFileContent -Path $HostsPath -Lines $out -Encoding $hosts.Encoding
     Remove-OldHostsBackup -Base $Base -Keep 5
 
     $isSystemHosts = $false

@@ -286,6 +286,10 @@ function Get-RunValueBlitzParts {
     else {
         $match = [regex]::Match($trimmed, '(?i)(BlitzReal\.exe|Blitz\.exe)(?=\s|$)')
         if (-not $match.Success) { return $result }
+        $prefix = $trimmed.Substring(0, $match.Index)
+        foreach ($token in ($prefix -split '\s+' | Where-Object { $_ })) {
+            if ($token -match '(?i)\.(exe|com|bat|cmd)$') { return $result }
+        }
         $exeEnd = $match.Index + $match.Length
         $exe = $trimmed.Substring(0, $exeEnd)
         $rest = $trimmed.Substring($exeEnd).TrimStart()

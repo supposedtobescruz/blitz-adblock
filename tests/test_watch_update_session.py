@@ -160,7 +160,8 @@ class DecideOnProcessesTests(unittest.TestCase):
 
 
 class SessionWatchTests(unittest.TestCase):
-    def _run(self, versions, pids, info, *, max_polls, started="1.0.0"):
+    def _run(self, versions, pids, info, *, max_polls, started="1.0.0",
+             sync_result=True, clear_requires_stop=False):
         calls = []
         logs = []
         slept = []
@@ -182,12 +183,22 @@ class SessionWatchTests(unittest.TestCase):
 
             return inner
 
+        def sync_fn():
+            calls.append("sync")
+            return sync_result
+
+        def clear_fn():
+            calls.append("clear")
+            if clear_requires_stop and "stop" not in calls:
+                raise AssertionError("cache clear ran before Blitz was stopped (dirs locked)")
+            return True
+
         outcome = watch_update.session_watch(
             version_fn=version_fn,
             info_fn=lambda: (calls.append("info"), info)[1],
             pids_fn=pids_fn,
-            sync_fn=record("sync"),
-            clear_cache_fn=record("clear"),
+            sync_fn=sync_fn,
+            clear_cache_fn=clear_fn,
             stop_fn=record("stop"),
             launch_fn=record("launch"),
             log_fn=logs.append,
@@ -210,9 +221,35 @@ class SessionWatchTests(unittest.TestCase):
         self.assertEqual(calls.count("version"), 3)
         self.assertEqual(
             [c for c in calls if c in ("sync", "clear", "stop", "launch")],
-            ["sync", "clear", "stop", "launch"],
+            ["sync", "stop", "clear", "launch"],
         )
         self.assertTrue(any("restarting" in line for line in logs))
+
+    def test_sync_failure_defers_without_stop_clear_or_launch(self):
+        outcome, calls, logs, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[10], [10]],
+            info={"pid": 10, "has_pac": False, "age_seconds": 20},
+            max_polls=3,
+            sync_result=False,
+        )
+        self.assertEqual(outcome, "deferred")
+        self.assertEqual([c for c in calls if c in ("sync", "clear", "stop", "launch")], ["sync"])
+        self.assertTrue(any("deferring" in line for line in logs))
+
+    def test_clear_runs_only_after_stop_locked_dir_scenario(self):
+        outcome, calls, _, _ = self._run(
+            versions=["1.0.0", "1.1.0"],
+            pids=[[10], [10]],
+            info={"pid": 10, "has_pac": False, "age_seconds": 20},
+            max_polls=3,
+            clear_requires_stop=True,
+        )
+        self.assertEqual(outcome, "restarted")
+        self.assertEqual(
+            [c for c in calls if c in ("sync", "stop", "clear", "launch")],
+            ["sync", "stop", "clear", "launch"],
+        )
 
     def test_two_mains_oldest_pac_youngest_pacless_young_restarts(self):
         # Regression: judging only the oldest (PAC'd, old) main would miss
@@ -229,7 +266,7 @@ class SessionWatchTests(unittest.TestCase):
         self.assertEqual(outcome, "restarted")
         self.assertEqual(
             [c for c in calls if c in ("sync", "clear", "stop", "launch")],
-            ["sync", "clear", "stop", "launch"],
+            ["sync", "stop", "clear", "launch"],
         )
 
     def test_old_pacless_process_defers_and_never_stops_blitz(self):

@@ -21,18 +21,81 @@ import argparse
 import os
 import sys
 import tempfile
+import unicodedata
 import urllib.request
 
 PSL_URL = "https://publicsuffix.org/list/public_suffix_list.dat"
 MAX_ATTEMPTS = 3
 TIMEOUT_SECONDS = 30
+MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
+DOWNLOAD_CHUNK = 65536
+REQUIRED_RULES = ("co.uk", "com.tr", "cloudfront.net", "github.io")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def download(url: str, timeout: int = TIMEOUT_SECONDS) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "blitz-adblock-update-psl/1"})
+    chunks = []
+    total = 0
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+        while True:
+            chunk = response.read(DOWNLOAD_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise ValueError(
+                    "download exceeds %d bytes" % MAX_DOWNLOAD_BYTES
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def validate_psl_text(text: str) -> str | None:
+    """Return an error string, or None when the text looks like the PSL."""
+    markers = {
+        "BEGIN ICANN DOMAINS": text.find("BEGIN ICANN DOMAINS"),
+        "END ICANN DOMAINS": text.find("END ICANN DOMAINS"),
+        "BEGIN PRIVATE DOMAINS": text.find("BEGIN PRIVATE DOMAINS"),
+        "END PRIVATE DOMAINS": text.find("END PRIVATE DOMAINS"),
+    }
+    for name, index in markers.items():
+        if index == -1:
+            return "missing PSL section marker %s" % name
+    if not (
+        markers["BEGIN ICANN DOMAINS"]
+        < markers["END ICANN DOMAINS"]
+        < markers["BEGIN PRIVATE DOMAINS"]
+        < markers["END PRIVATE DOMAINS"]
+    ):
+        return "PSL section markers out of order"
+    rules = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        token = stripped.split()[0]
+        body = token
+        if body.startswith("!"):
+            body = body[1:]
+        elif body.startswith("*."):
+            body = body[2:]
+        if not body or "*" in body or "!" in body:
+            return "invalid PSL rule syntax: %r" % token
+        for label in body.split("."):
+            if not label or len(label) > 63:
+                return "invalid PSL rule label in %r" % token
+            if not all(
+                unicodedata.category(ch)[0] in "LMN" or ch in "-_" for ch in label
+            ):
+                return "invalid PSL rule label in %r" % token
+        rules.add(token.lower())
+    if len(rules) < 5000:
+        return "PSL has only %d rules" % len(rules)
+    for required in REQUIRED_RULES:
+        if required not in rules:
+            return "PSL missing required rule %s" % required
+    return None
 
 
 def main() -> int:
@@ -64,18 +127,11 @@ def main() -> int:
     except UnicodeDecodeError as exc:
         print("ERROR: downloaded PSL is not valid UTF-8: %s" % exc, file=sys.stderr)
         return 1
-    if "BEGIN ICANN DOMAINS" not in text or "END PRIVATE DOMAINS" not in text:
-        print("ERROR: downloaded content does not look like the PSL", file=sys.stderr)
-        return 1
-    rules = {
-        line.strip()
-        for line in text.splitlines()
-        if line.strip() and not line.strip().startswith("//")
-    }
-    if len(rules) < 5000 or "com.tr" not in rules or "cloudfront.net" not in rules:
+    validation_error = validate_psl_text(text)
+    if validation_error is not None:
         print(
-            "ERROR: downloaded PSL failed sanity checks (%d rules, markers ok but content suspicious); keeping existing file"
-            % len(rules),
+            "ERROR: downloaded PSL failed sanity checks (%s); keeping existing file"
+            % validation_error,
             file=sys.stderr,
         )
         return 1

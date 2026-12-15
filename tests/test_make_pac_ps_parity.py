@@ -158,6 +158,54 @@ class MakePacParityTests(unittest.TestCase):
             )
             self.assertNotEqual(ps.returncode, 0, ps.stdout + ps.stderr)
 
+    def _assert_both_reject(self, domains: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            domains_path = os.path.join(tmp, "domains.txt")
+            with open(domains_path, "w", encoding="utf-8") as fh:
+                fh.write(domains)
+            py_dir = os.path.join(tmp, "py")
+            ps_dir = os.path.join(tmp, "ps")
+            os.makedirs(py_dir)
+            os.makedirs(ps_dir)
+            py = subprocess.run(
+                [sys.executable, PY_SCRIPT, "-d", domains_path, "-o", py_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            ps = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", PS_SCRIPT,
+                 "-Domains", domains_path, "-Out", ps_dir],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(py.returncode, 0, py.stdout + py.stderr)
+            self.assertNotEqual(ps.returncode, 0, ps.stdout + ps.stderr)
+            for name in OUTPUTS:
+                self.assertFalse(os.path.exists(os.path.join(py_dir, name)), name)
+                self.assertFalse(os.path.exists(os.path.join(ps_dir, name)), name)
+
+    def test_loose_ip_forms_are_domains_in_both(self):
+        # Python ipaddress rejects these as IPv4 literals (leading zero,
+        # short form, hex octet), so both treat them as ordinary domains.
+        with tempfile.TemporaryDirectory() as tmp:
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8") as fh:
+                fh.write("example.com\n010.0.0.1\n1.2.3\n0x7f.0.0.1\n256.0.0.1\n")
+            self._assert_parity(domains)
+
+    def test_strict_ipv4_and_bracketed_ipv6_rejected_by_both(self):
+        self._assert_both_reject("example.com\n127.0.0.1\n")
+        self._assert_both_reject("example.com\n[::1]\n")
+
+    def test_idn_psl_punycode_hosts_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            domains = os.path.join(tmp, "domains.txt")
+            with open(domains, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "ads.xn--aroport-bya.ci\n"
+                    "ads.xn--55qx5d.cn\n"
+                    "example.com\n"
+                )
+            self._assert_parity(domains)
+
     def test_bom_domain_list_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             domains = os.path.join(tmp, "domains.txt")

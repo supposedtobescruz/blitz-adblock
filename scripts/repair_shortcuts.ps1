@@ -3,8 +3,9 @@
 # and records first-seen originals in build\wiring-state.json.
 #
 # Each shortcut and Run value is handled independently: state-save and Save()
-# failures leave that item untouched and are printed as FAILED lines. Repair is
-# a best-effort background safety, so the exit code stays 0.
+# failures leave that item untouched and are printed as FAILED lines. The exit
+# code is nonzero when any item failed, so the launcher only stamps a
+# successful repair.
 param(
     [string]$Base = $PSScriptRoot,
     [switch]$SkipAutostart,
@@ -90,8 +91,16 @@ function Repair-Shortcut([string]$Path, [string]$StateFile) {
 
 foreach ($dir in $ShortcutDirs) {
     if (-not (Test-Path $dir)) { continue }
-    Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-        Repair-Shortcut -Path $_.FullName -StateFile $StatePath
+    $enumErrors = $null
+    $shortcutItems = @(Get-ChildItem $dir -Filter *.lnk -Recurse -ErrorAction Continue -ErrorVariable enumErrors)
+    if ($enumErrors) {
+        foreach ($enumError in @($enumErrors)) {
+            $script:failures++
+            Write-Host "FAILED: enumerating shortcuts in $dir - $($enumError.Exception.Message)"
+        }
+    }
+    foreach ($shortcutItem in $shortcutItems) {
+        Repair-Shortcut -Path $shortcutItem.FullName -StateFile $StatePath
     }
 }
 
@@ -101,7 +110,7 @@ if (-not $SkipAutostart) {
     if ($properties) {
         foreach ($property in $properties.PSObject.Properties) {
             try {
-                if ($property.Name -like 'PS*') { continue }
+                if ($property.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider', 'PSIsContainer')) { continue }
                 $value = [string]$property.Value
                 $parts = Get-RunValueBlitzParts $value
                 if ($parts.IsBlitz -and -not (Test-WiringLauncherArguments $value)) {
@@ -140,4 +149,5 @@ if (-not $SkipAutostart) {
 }
 
 Write-Host "done: $repaired repair(s), $failures failure(s)"
+if ($failures -gt 0) { exit 1 }
 exit 0

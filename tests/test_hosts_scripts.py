@@ -272,6 +272,60 @@ class HostsScriptTests(unittest.TestCase):
         self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
         self.assertEqual(len(self._backups()), 5)
 
+    def test_mixed_endings_and_missing_final_newline_preserved(self) -> None:
+        mixed = (
+            "# first line\n"
+            "127.0.0.1 localhost\r\n"
+            "192.168.1.10 printer.lan\r"
+            "10.0.0.5 server.lan"
+        )
+        _write_bytes(self.hosts, BOM + mixed.encode("utf-8"))
+
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        text = self._hosts_text()
+        # Every kept user line survives byte for byte as a prefix.
+        self.assertTrue(text.startswith(mixed + "\n"), repr(text[:len(mixed) + 10]))
+        self.assertIn("127.0.0.1 localhost\r\n", text)
+        self.assertIn("192.168.1.10 printer.lan\r", text)
+
+        reverted = self._revert()
+        self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
+        reverted_text = self._hosts_text()
+        self.assertIn("127.0.0.1 localhost\r\n", reverted_text)
+        self.assertIn("192.168.1.10 printer.lan\r", reverted_text)
+        self.assertTrue(reverted_text.endswith("10.0.0.5 server.lan\n"), repr(reverted_text[-30:]))
+
+    def test_mixed_endings_roundtrip_when_fully_terminated(self) -> None:
+        mixed = (
+            "# first line\n"
+            "127.0.0.1 localhost\r\n"
+            "192.168.1.10 printer.lan\r"
+            "10.0.0.5 server.lan\n"
+        )
+        _write_bytes(self.hosts, BOM + mixed.encode("utf-8"))
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        self.assertTrue(self._hosts_text().startswith(mixed))
+        reverted = self._revert()
+        self.assertEqual(reverted.returncode, 0, reverted.stdout + reverted.stderr)
+        self.assertEqual(self._hosts_text(), mixed)
+
+    def test_domain_normalize_lowercase_trailing_dot_and_dedupe(self) -> None:
+        _write_bytes(
+            self.domains,
+            b"Example.COM.\nexample.com\nEXAMPLE.COM\nsub.Example.Org.\n",
+        )
+        applied = self._apply()
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        text = self._hosts_text()
+        self.assertEqual(text.count("0.0.0.0 example.com"), 1)
+        self.assertEqual(text.count("0.0.0.0 www.example.com"), 1)
+        self.assertIn("0.0.0.0 sub.example.org", text)
+        self.assertNotIn("Example.COM", text)
+        self.assertNotIn("example.com.\r", text)
+        self.assertNotIn("0.0.0.0 example.com.\n", text)
+
     def test_touched_scripts_parse_without_errors(self) -> None:
         script = os.path.join(self.tmp, "parse.ps1")
         quoted = ", ".join(

@@ -34,10 +34,16 @@ import argparse
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
 import time
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows test doubles
+    msvcrt = None  # type: ignore[assignment]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -48,7 +54,11 @@ from logutil import rotate_log  # noqa: E402
 PAC_URL = os.path.join(ROOT, "build", "blitz-pac-url.txt")
 STATE = os.path.join(ROOT, "build", ".state.json")
 WATCH_LOG = os.path.join(ROOT, "build", "update-watch.log")
-WATCH_LOCK = os.path.join(ROOT, "build", ".update-watch.lock")
+# The lock lives at the BlitzNoAds root, outside the swappable app tree
+# (grandparent of the build/log dir), so an install replacing the app dir
+# cannot strand a stale lock or delete a live watcher's lock.
+WATCH_LOCK = os.path.join(os.path.dirname(ROOT), ".update-watch.lock")
+LEGACY_WATCH_LOCK = os.path.join(ROOT, "build", ".update-watch.lock")
 
 
 def _env_path(env_name: str, *parts: str) -> str:
@@ -124,44 +134,129 @@ def _pid_alive(pid) -> bool:
     return True
 
 
-def acquire_singleton_lock(lock_path: str) -> str | None:
-    """Create ``lock_path`` exclusively and stamp our pid into it.
+_HELD_LOCKS: dict = {}
+# The OS lock sits on a padding byte far past the content line: locking byte
+# 0 would make the "<pid> <mode>" line unreadable to other processes (the
+# launcher reads it for mode takeover), so the lock range starts at 4096 and
+# the file is padded to just past it.
+_LOCK_OFFSET = 4096
 
-    Returns the path when this process owns the lock, or None when a live
-    watcher already holds it (the caller then exits 0 silently). A lock whose
-    recorded pid is dead is stale (crashed/killed watcher): it is removed and
-    creation retried once.
+
+def _lock_bytes(fd: int) -> None:
+    os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+    if msvcrt is not None:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - exercised only off Windows
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _read_lock_content(lock_path: str) -> tuple[int | None, str]:
+    # os.open/read on purpose: the C-runtime open() refuses files carrying an
+    # msvcrt lock elsewhere in the file, while the low-level read (like the
+    # launcher's PowerShell read) sees the unlocked content line fine.
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+        text = os.read(fd, 4096).decode("utf-8", errors="replace").splitlines()[0].strip() if os.fstat(fd).st_size else ""
+    except (OSError, IndexError):
+        return None, ""
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not text:
+        return None, ""
+    parts = text.split()
+    try:
+        pid = int(parts[0])
+    except (ValueError, IndexError):
+        return None, ""
+    mode = parts[1].lower() if len(parts) > 1 else ""
+    return pid, mode
+
+
+def read_watch_lock(lock_path: str) -> tuple[int | None, str]:
+    """Return ``(pid, mode)`` recorded in the watcher lock file."""
+    return _read_lock_content(lock_path)
+
+
+def _kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
+def acquire_singleton_lock(lock_path: str, mode: str = "pac") -> str | None:
+    """Take the watcher singleton lock with an OS file lock held for life.
+
+    The lock file content is ``"<pid> <mode>"``. Returns the path when this
+    process owns the lock, or None when a live watcher with the same mode
+    already holds it (the caller then exits 0 silently). A live holder with a
+    different mode is killed best-effort and acquisition retried briefly
+    (mode takeover); a stale/dead holder's lock is free at the OS level and
+    is reclaimed immediately.
     """
-    parent = os.path.dirname(os.path.abspath(lock_path))
+    mode = (mode or "pac").lower()
+    absolute = os.path.abspath(lock_path)
+    if absolute in _HELD_LOCKS:
+        return None
+    parent = os.path.dirname(absolute)
     try:
         os.makedirs(parent, exist_ok=True)
     except OSError:
         return None
-    for _attempt in range(2):
+    # Legacy lock inside the swappable build dir: ignored, removed best-effort.
+    legacy = os.path.join(os.path.dirname(os.path.abspath(WATCH_LOG)), ".update-watch.lock")
+    if os.path.abspath(legacy) != absolute:
         try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            recorded = None
-            try:
-                with open(lock_path, encoding="utf-8", errors="replace") as fh:
-                    recorded = fh.readline().strip()
-            except OSError:
-                recorded = None
-            if recorded and _pid_alive(recorded):
-                return None
-            try:
-                os.remove(lock_path)
-            except OSError:
-                return None
-            continue
-        except OSError:
-            return None
-        try:
-            os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+            os.remove(legacy)
         except OSError:
             pass
-        finally:
-            os.close(fd)
+    killed = False
+    for _attempt in range(50):
+        fd = None
+        try:
+            fd = os.open(absolute, os.O_CREAT | os.O_RDWR)
+            try:
+                if os.fstat(fd).st_size <= _LOCK_OFFSET:
+                    os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+                    os.write(fd, b" ")
+            except OSError:
+                pass
+            _lock_bytes(fd)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            holder_pid, holder_mode = _read_lock_content(absolute)
+            if holder_pid is not None and _pid_alive(holder_pid):
+                if holder_mode and holder_mode != mode and not killed:
+                    _kill_pid(holder_pid)
+                    killed = True
+                elif holder_mode == mode:
+                    return None
+                # Different/unknown mode holder is dying (or just killed):
+                # fall through to the bounded retry.
+            time.sleep(0.1)
+            continue
+        try:
+            content = ("%d %s\n" % (os.getpid(), mode)).encode("ascii")
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, content)
+            padding = (_LOCK_OFFSET + 1) - len(content)
+            if padding > 0:
+                os.write(fd, b" " * padding)
+        except OSError:
+            pass
+        _HELD_LOCKS[absolute] = fd
         return lock_path
     return None
 
@@ -169,13 +264,16 @@ def acquire_singleton_lock(lock_path: str) -> str | None:
 def release_singleton_lock(lock_path: str | None) -> None:
     if not lock_path:
         return
-    try:
-        with open(lock_path, encoding="utf-8", errors="replace") as fh:
-            recorded = fh.readline().strip()
-        if recorded == str(os.getpid()):
-            os.remove(lock_path)
-    except OSError:
-        pass
+    absolute = os.path.abspath(lock_path)
+    fd = _HELD_LOCKS.pop(absolute, None)
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    # The lock file itself is deliberately left in place: deleting it would
+    # hand the next acquirer a different inode and break the OS lock. The
+    # next acquire re-locks the same file and rewrites the content.
 
 
 def read_since(path: str, offset: int) -> tuple[list[str], int]:
@@ -293,11 +391,14 @@ def blitz_pids() -> list[int]:
 def stop_blitz() -> None:
     log("stopping Blitz processes before restart")
     for name in BLITZ_IMAGE_NAMES:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/IM", name],
-            capture_output=True,
-            timeout=60,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/IM", name],
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log("taskkill for %s failed (continuing): %s" % (name, exc))
     for _ in range(20):
         if not blitz_pids():
             return
@@ -652,9 +753,14 @@ def session_watch(
                     "session watch: version %s -> %s, young PAC-less process; "
                     "rebuilding PAC and restarting" % (started_version, current)
                 )
-                sync_fn()
-                clear_cache_fn()
+                if not sync_fn():
+                    log_fn(
+                        "session watch: PAC rebuild failed; deferring restart "
+                        "to the next launcher start"
+                    )
+                    return "deferred"
                 stop_fn()
+                clear_cache_fn()
                 launch_fn()
                 return "restarted"
             if decision == "defer":
@@ -792,15 +898,16 @@ def _main_impl() -> int:
         return 0
 
     if not sync_pac():
-        return 1
-
-    clear_cache()
+        log("PAC rebuild failed; deferring restart to the next launcher start")
+        return 0
 
     # Give the updater a moment to settle, then make sure the running instance
-    # carries our PAC argument.
+    # carries our PAC argument. Order: sync (above) -> stop -> clear -> launch,
+    # so the cache clear runs with Blitz stopped and its dirs unlocked.
     time.sleep(10)
     if blitz_pids():
         stop_blitz()
+    clear_cache()
     restart_blitz(proxy_mode=args.proxy_mode)
     return 0
 
@@ -808,7 +915,10 @@ def _main_impl() -> int:
 def main() -> int:
     # Singleton: repeated launcher invocations must not spawn overlapping
     # watchers. A second instance exits 0 silently (no log line, no work).
-    lock_path = acquire_singleton_lock(WATCH_LOCK)
+    # A holder with a different mode (pac vs proxy) is taken over inside
+    # acquire_singleton_lock, so the newest launcher wins.
+    mode = "proxy" if "--proxy-mode" in sys.argv else "pac"
+    lock_path = acquire_singleton_lock(WATCH_LOCK, mode=mode)
     if lock_path is None:
         return 0
     try:

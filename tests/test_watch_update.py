@@ -252,6 +252,96 @@ class SingletonLockTests(unittest.TestCase):
             self.assertIsNotNone(acquired)
             watch_update.release_singleton_lock(acquired)
 
+    def test_lock_content_records_pid_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            acquired = watch_update.acquire_singleton_lock(lock, mode="proxy")
+            self.assertIsNotNone(acquired)
+            try:
+                pid, mode = watch_update.read_watch_lock(lock)
+                self.assertEqual(pid, os.getpid())
+                self.assertEqual(mode, "proxy")
+            finally:
+                watch_update.release_singleton_lock(acquired)
+
+    def test_default_lock_is_at_blitznoads_root_not_build_dir(self):
+        self.assertEqual(
+            watch_update.WATCH_LOCK,
+            os.path.join(os.path.dirname(watch_update.ROOT), ".update-watch.lock"),
+        )
+        self.assertEqual(
+            watch_update.LEGACY_WATCH_LOCK,
+            os.path.join(watch_update.ROOT, "build", ".update-watch.lock"),
+        )
+
+    def _start_holder(self, tmp, lock, mode):
+        holder_script = os.path.join(tmp, "holder.py")
+        with open(holder_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "sys.path.insert(0, %r)\n"
+                "import watch_update\n"
+                "lock = watch_update.acquire_singleton_lock(sys.argv[1], mode=sys.argv[2])\n"
+                "assert lock is not None\n"
+                "open(sys.argv[3], 'w').write('ready')\n"
+                "time.sleep(60)\n" % os.path.join(ROOT, "scripts")
+            )
+        ready = os.path.join(tmp, "ready.txt")
+        proc = mock.Mock()
+        import subprocess as _sp
+        proc = _sp.Popen(
+            [sys.executable, holder_script, lock, mode, ready],
+            stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+        )
+        deadline = 10.0
+        import time as _time
+        start = _time.monotonic()
+        while _time.monotonic() - start < deadline:
+            if os.path.exists(ready):
+                break
+            if proc.poll() is not None:
+                break
+            _time.sleep(0.05)
+        self.assertTrue(os.path.exists(ready), "holder did not take the lock")
+        return proc
+
+    def test_same_mode_second_instance_refused_cross_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            holder = self._start_holder(tmp, lock, "proxy")
+            try:
+                pid, mode = watch_update.read_watch_lock(lock)
+                self.assertEqual(pid, holder.pid)
+                self.assertEqual(mode, "proxy")
+                self.assertIsNone(
+                    watch_update.acquire_singleton_lock(lock, mode="proxy")
+                )
+                self.assertIsNone(holder.poll())
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=10)
+
+    def test_different_mode_takes_over_cross_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".update-watch.lock")
+            holder = self._start_holder(tmp, lock, "proxy")
+            acquired = None
+            try:
+                acquired = watch_update.acquire_singleton_lock(lock, mode="pac")
+                self.assertIsNotNone(acquired)
+                holder.wait(timeout=10)
+                self.assertIsNotNone(holder.poll())
+                pid, mode = watch_update.read_watch_lock(lock)
+                self.assertEqual(pid, os.getpid())
+                self.assertEqual(mode, "pac")
+            finally:
+                if acquired is not None:
+                    watch_update.release_singleton_lock(acquired)
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=10)
+
     def test_main_second_instance_exits_zero_without_running_impl(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = os.path.join(tmp, ".update-watch.lock")
@@ -291,6 +381,67 @@ class NoneVerdictFallbackTests(unittest.TestCase):
             kwargs = session_watch.call_args.kwargs
             self.assertEqual(kwargs["started_version"], "1.0.0")
             self.assertEqual(kwargs["max_polls"], 1)
+
+
+class BootRestartTests(unittest.TestCase):
+    def _run_boot(self, tmp, sync_result):
+        watch_log = os.path.join(tmp, "update-watch.log")
+        asar = os.path.join(tmp, "app.asar")
+        app_log = os.path.join(tmp, "app.log")
+        for path in (asar, app_log):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("")
+        argv = ["watch_update.py", "--asar", asar, "--log", app_log]
+        calls = []
+
+        def record(name, value=True):
+            def inner(*args, **kwargs):
+                calls.append(name)
+                return value
+
+            return inner
+
+        with mock.patch.object(watch_update, "WATCH_LOG", watch_log), \
+                mock.patch.object(watch_update, "installed_version",
+                                  side_effect=["1.0.0", "1.1.0"]), \
+                mock.patch.object(watch_update, "poll_boot_window",
+                                  return_value=("update", False)), \
+                mock.patch.object(watch_update, "sync_pac",
+                                  lambda: (calls.append("sync"), sync_result)[1]), \
+                mock.patch.object(watch_update, "stop_blitz", record("stop")), \
+                mock.patch.object(watch_update, "clear_cache", record("clear")), \
+                mock.patch.object(watch_update, "restart_blitz", record("restart")), \
+                mock.patch.object(watch_update, "blitz_pids", return_value=[123]), \
+                mock.patch.object(watch_update.time, "sleep", lambda seconds: None), \
+                mock.patch.object(sys, "argv", argv):
+            rc = watch_update._main_impl()
+        return rc, calls
+
+    def test_sync_failure_defers_without_stop_clear_or_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, calls = self._run_boot(tmp, sync_result=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["sync"])
+
+    def test_restart_order_is_sync_stop_clear_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, calls = self._run_boot(tmp, sync_result=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, ["sync", "stop", "clear", "restart"])
+
+
+class StopBlitzTests(unittest.TestCase):
+    def test_taskkill_failures_are_logged_and_do_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch_log = os.path.join(tmp, "update-watch.log")
+            failure = watch_update.subprocess.TimeoutExpired(cmd="taskkill", timeout=60)
+            with mock.patch.object(watch_update, "WATCH_LOG", watch_log), \
+                    mock.patch.object(watch_update.subprocess, "run", side_effect=failure), \
+                    mock.patch.object(watch_update, "blitz_pids", return_value=[]):
+                watch_update.stop_blitz()
+            with open(watch_log, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("continuing", text)
 
 
 class DefaultPathTests(unittest.TestCase):

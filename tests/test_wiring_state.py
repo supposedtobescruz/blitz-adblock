@@ -366,7 +366,7 @@ class WiringResilienceTests(unittest.TestCase):
                 ],
             )
 
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("FAILED", result.stdout)
             after = _read_shortcut(lnk)
             self.assertEqual(_canonical(after["TargetPath"]), _canonical(original["TargetPath"]))
@@ -424,6 +424,11 @@ class ExactMatchAndForwardingHelperTests(unittest.TestCase):
             ('"C:\\Fake\\Other.exe" --path=C:\\Fake\\Blitz.exe', "False:"),
             (r"C:\Fake\BlitzReal.exe --x", "True:--x"),
             ('"C:\\Fake\\Blitz.exe"', "True:"),
+            # Unquoted: a preceding .exe/.com/.bat/.cmd token means the Blitz
+            # name is an argument of that program, not the executable.
+            (r"C:\Fake\helper.exe C:\Fake\Blitz.exe --autostart", "False:"),
+            (r"runner.cmd C:\Fake\Blitz.exe --autostart", "False:"),
+            (r"C:\Fake\Blitz.exe --autostart", "True:--autostart"),
         ]
         lines = []
         for index, (value, _expected) in enumerate(cases):
@@ -439,6 +444,27 @@ class ExactMatchAndForwardingHelperTests(unittest.TestCase):
             self.assertEqual(
                 self._value(out, "RUN%d:" % index), expected, "case %d" % index
             )
+
+    def test_provider_properties_skipped_by_exact_name_only(self):
+        for path in (RETARGET, REPAIR):
+            with open(path, encoding="utf-8") as fh:
+                source = fh.read()
+            self.assertNotIn("-like 'PS*'", source, path)
+            for name in ("PSPath", "PSParentPath", "PSChildName",
+                         "PSDrive", "PSProvider", "PSIsContainer"):
+                self.assertIn("'%s'" % name, source, path)
+
+    def test_enumeration_errors_counted_as_failures(self):
+        for path in (RETARGET, REPAIR):
+            with open(path, encoding="utf-8") as fh:
+                source = fh.read()
+            self.assertIn("-ErrorVariable enumErrors", source, path)
+            self.assertIn("enumerating shortcuts in $dir", source, path)
+
+    def test_repair_exits_nonzero_on_failures(self):
+        with open(REPAIR, encoding="utf-8") as fh:
+            source = fh.read()
+        self.assertIn("if ($failures -gt 0) { exit 1 }", source)
 
     @unittest.skipUnless(POWERSHELL, "PowerShell is required")
     def test_launcher_arguments_forwarding_and_crlf_limitation(self):

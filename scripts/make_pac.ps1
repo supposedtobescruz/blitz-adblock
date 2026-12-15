@@ -22,6 +22,22 @@ $BlockProxy = 'PROXY 127.0.0.1:10009'
 $PslPath = Join-Path $PSScriptRoot '..\data\public_suffix_list.dat'
 $DataUrlPrefix = 'data:application/x-ns-proxy-autoconfig,'
 
+function ConvertTo-IdnaHost([string]$Value) {
+    # Mirror make_pac.py _idna_encode_host: IDNA-encode each label, keep the
+    # original label on error.
+    $idn = New-Object System.Globalization.IdnMapping
+    $encoded = @()
+    foreach ($label in $Value.Split('.')) {
+        try {
+            $encoded += $idn.GetAscii($label)
+        }
+        catch {
+            $encoded += $label.ToLowerInvariant()
+        }
+    }
+    return ($encoded -join '.')
+}
+
 function Read-PslRuleSet([string]$Path) {
     $exact = New-Object 'System.Collections.Generic.HashSet[string]'
     $wildcard = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -31,13 +47,13 @@ function Read-PslRuleSet([string]$Path) {
         if (-not $line -or $line.StartsWith('//')) { continue }
         $rule = ($line -split '\s+')[0].ToLowerInvariant()
         if ($rule.StartsWith('!')) {
-            [void]$exception.Add($rule.Substring(1))
+            [void]$exception.Add((ConvertTo-IdnaHost $rule.Substring(1)))
         }
         elseif ($rule.StartsWith('*.')) {
-            [void]$wildcard.Add($rule.Substring(2))
+            [void]$wildcard.Add((ConvertTo-IdnaHost $rule.Substring(2)))
         }
         else {
-            [void]$exact.Add($rule)
+            [void]$exact.Add((ConvertTo-IdnaHost $rule))
         }
     }
     return @{ Exact = $exact; Wildcard = $wildcard; Exception = $exception }
@@ -49,11 +65,34 @@ function ConvertTo-Host([string]$Value) {
     return $hostName
 }
 
+function Test-StrictIpv4Literal([string]$Value) {
+    # Mirror Python ipaddress.IPv4Address: exactly four decimal octets,
+    # 0-255, no leading zeros unless the octet is a single 0. Loose forms
+    # .NET TryParse accepts (1.2.3, 010.0.0.1, 0x7f.0.0.1) are not IP
+    # literals here and fall through to label validation as domains.
+    $parts = $Value.Split('.')
+    if ($parts.Length -ne 4) { return $false }
+    foreach ($part in $parts) {
+        if ($part -cnotmatch '^(0|[1-9][0-9]*)$') { return $false }
+        if ([int]$part -gt 255) { return $false }
+    }
+    return $true
+}
+
+function Test-IpLiteral([string]$Value) {
+    if ($Value.StartsWith('[') -and $Value.EndsWith(']') -and $Value.Length -gt 2) {
+        $inner = $Value.Substring(1, $Value.Length - 2)
+        if (Test-StrictIpv4Literal $inner) { return $true }
+        $ipParsed = $null
+        return [System.Net.IPAddress]::TryParse($inner, [ref]$ipParsed)
+    }
+    return (Test-StrictIpv4Literal $Value)
+}
+
 function Assert-ValidHost([string]$HostName) {
     if (-not $HostName) { throw 'empty hostname' }
     if ($HostName.Length -gt 253) { throw "hostname too long: $HostName" }
-    $ipParsed = $null
-    if ([System.Net.IPAddress]::TryParse($HostName, [ref]$ipParsed)) {
+    if (Test-IpLiteral $HostName) {
         throw "IP literal in domain list: $HostName"
     }
     foreach ($label in $HostName.Split('.')) {
