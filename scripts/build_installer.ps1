@@ -68,6 +68,9 @@ $InformationalVersion = $Version
 # therefore stays in source and is checked against pyproject here: a stale
 # value fails the build instead of shipping silently.
 $source = Join-Path $repo 'installer\BlitzNoAdsSetup.cs'
+# Shared Fluent 2 GUI primitives and shell helpers, compiled into Setup and
+# Clean so both windows draw the same design tokens.
+$fluentUi = Join-Path $repo 'installer\FluentUi.cs'
 $setupVersionMatch = [regex]::Match(
     (Get-Content -LiteralPath $source -Raw),
     'internal const string Version = "([^"]+)";')
@@ -370,6 +373,7 @@ if (-not $NoManifest) {
 }
 $arguments += $setupInfo
 $arguments += $source
+$arguments += $fluentUi
 Invoke-Csc $arguments
 
 $cleanArguments = @(
@@ -438,6 +442,7 @@ $cleanArguments += ('/resource:' + (Join-Path $repo 'scripts\wiring_state.ps1') 
 $cleanArguments += ('/resource:' + (Join-Path $repo 'scripts\hosts_revert.ps1') + ',HostsRevertPs1')
 $cleanArguments += $cleanInfo
 $cleanArguments += $cleanSource
+$cleanArguments += $fluentUi
 Invoke-Csc $cleanArguments
 
 # --- report -----------------------------------------------------------------
