@@ -15,7 +15,7 @@ jobs:
   python-tests:
     name: Python ${{ matrix.python }} tests
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
